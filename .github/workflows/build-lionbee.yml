@@ -1,0 +1,61 @@
+name: Build LionBee ELRS Targets
+
+on:
+  push:
+    branches:
+      - '2026.12.2-release'
+      - '*-release'
+  pull_request:
+    branches:
+      - '2026.12.2-release'
+      - '*-release'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - LionBee_ELRS_V3
+          - LionBee_ELRS_V4
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Initialize required submodules
+        run: |
+          git submodule sync
+          git submodule update --init -- src/config lib/modules/mavlink lib/modules/dronecan/libcanard
+
+      - name: Cache ARM GNU toolchain
+        id: cache-arm-sdk
+        uses: actions/cache@v5
+        with:
+          path: tools
+          key: ${{ runner.os }}-arm-sdk-${{ hashFiles('mk/tools.mk') }}
+
+      - name: Install ARM GNU toolchain
+        if: steps.cache-arm-sdk.outputs.cache-hit != 'true'
+        run: make arm_sdk_install
+
+      - name: Build ${{ matrix.target }}
+        run: |
+          make -j"$(nproc)" EXTRA_FLAGS=-Werror ${{ matrix.target }}
+          make -j"$(nproc)" EXTRA_FLAGS=-Werror ${{ matrix.target }}_rev
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.target }}
+          path: obj/*_${{ matrix.target == 'LionBee_ELRS_V3' && 'LIONBEE_V1_ELRS_V3' || 'LIONBEE_V1_ELRS_V4' }}*.hex
+          if-no-files-found: error
+          retention-days: 60
