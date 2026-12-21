@@ -32,6 +32,7 @@
 
 #include "build/debug.h"
 
+#include "drivers/exti.h"
 #include "drivers/io.h"
 #include "drivers/dma.h"
 #include "drivers/motor_impl.h"
@@ -50,7 +51,9 @@
 
 #include "drivers/accgyro/accgyro_virtual.h"
 #include "drivers/barometer/barometer_virtual.h"
+#include "drivers/compass/compass_virtual.h"
 #include "flight/imu.h"
+#include "flight/position.h"
 
 #include "config/feature.h"
 #include "config/config.h"
@@ -66,11 +69,28 @@
 #include "rx/rx.h"
 #include "rx/spektrum.h"
 
+#include "fc/rc.h"
+#include "fc/rc_controls.h"
+#include "fc/runtime_config.h"
+#include "sensors/sensors.h"
+#include "pg/flight_plan.h"
+
 #include "io/gps.h"
 #include "io/gps_virtual.h"
 
 #include "dyad.h"
 #include "udplink.h"
+#include "sitl_attitude.h"
+#include "sitl_gyro.h"
+#include "sitl_rate.h"
+
+// ENABLE_GAZEBO_BRIDGE selects the Gazebo-specific packet handling below
+// (pressure derived from altitude, attitude quaternion conjugation). target.h
+// defaults it to 1; configs set 0 for the legacy bridges. Require it to be
+// explicitly 0 or 1 so an accidental non-boolean value (which would quietly read
+// as "Gazebo") fails the build instead.
+STATIC_ASSERT((ENABLE_GAZEBO_BRIDGE) == 0 || (ENABLE_GAZEBO_BRIDGE) == 1,
+              ENABLE_GAZEBO_BRIDGE_must_be_0_or_1);
 
 uint32_t SystemCoreClock;
 
@@ -84,12 +104,103 @@ static bool fdm_received = false;
 
 static struct timespec start_time;
 static double simRate = 1.0;
+static sitlRateEstimator_t simRateEstimator;
 static pthread_t tcpWorker, udpWorker, udpWorkerRC;
 static bool workerRunning = true;
 static udpLink_t stateLink, pwmLink, pwmRawLink, rcLink;
 static pthread_mutex_t updateLock;
 static pthread_mutex_t mainLoopLock;
 static char simulator_ip[32] = "127.0.0.1";
+
+static const char *configFilePath = NULL;
+
+// GPX track logging for post-flight visualisation (enabled with --gpx)
+static FILE *gpxTrackFile = NULL;
+static bool gpxHeaderWritten = false;
+static bool gpxEnabled = false;
+
+#if ENABLE_FLIGHT_PLAN
+static const char *gpxWaypointTypeName(uint8_t type)
+{
+    switch (type) {
+    case WAYPOINT_TYPE_FLYOVER: return "FLYOVER";
+    case WAYPOINT_TYPE_FLYBY:   return "FLYBY";
+    case WAYPOINT_TYPE_HOLD:    return "HOLD";
+    case WAYPOINT_TYPE_LAND:    return "LAND";
+    default:                    return "UNKNOWN";
+    }
+}
+#endif
+
+static void gpxTrackOpen(void)
+{
+    gpxTrackFile = fopen("sitl_track.gpx", "w");
+    if (gpxTrackFile) {
+        fprintf(gpxTrackFile,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<gpx version=\"1.1\" creator=\"Betaflight SITL\"\n"
+            "     xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
+
+#if ENABLE_FLIGHT_PLAN
+        // Flight plan waypoints as GPX points of interest
+        const flightPlanConfig_t *plan = flightPlanConfig();
+        for (uint8_t i = 0; i < plan->waypointCount && i < MAX_WAYPOINTS; i++) {
+            const waypoint_t *wp = &plan->waypoints[i];
+            fprintf(gpxTrackFile,
+                "  <wpt lat=\"%.7f\" lon=\"%.7f\">\n"
+                "    <ele>%.2f</ele>\n"
+                "    <name>WP%d %s</name>\n"
+                "  </wpt>\n",
+                (double)wp->latitude / 1e7,
+                (double)wp->longitude / 1e7,
+                (double)wp->altitude / 100.0,
+                i, gpxWaypointTypeName(wp->type));
+        }
+#endif
+
+        fprintf(gpxTrackFile,
+            "  <trk>\n"
+            "    <name>SITL Flight Track</name>\n"
+            "    <trkseg>\n");
+        gpxHeaderWritten = true;
+    }
+}
+
+static void gpxTrackWrite(double lat, double lon, double altM)
+{
+    if (!gpxTrackFile) {
+        gpxTrackOpen();
+    }
+    if (!gpxTrackFile) {
+        return;
+    }
+    char iso[32];
+    const time_t now = time(NULL);
+    struct tm tm_utc;
+    gmtime_r(&now, &tm_utc);
+    strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    fprintf(gpxTrackFile,
+        "      <trkpt lat=\"%.7f\" lon=\"%.7f\">\n"
+        "        <ele>%.2f</ele>\n"
+        "        <time>%s</time>\n"
+        "      </trkpt>\n",
+        lat, lon, altM, iso);
+    fflush(gpxTrackFile);
+}
+
+static void gpxTrackClose(void)
+{
+    if (gpxTrackFile && gpxHeaderWritten) {
+        fprintf(gpxTrackFile,
+            "    </trkseg>\n"
+            "  </trk>\n"
+            "</gpx>\n");
+        fclose(gpxTrackFile);
+        gpxTrackFile = NULL;
+        gpxHeaderWritten = false;
+        printf("[SITL] GPS track written to sitl_track.gpx\n");
+    }
+}
 
 #define PORT_PWM_RAW    9001    // Out
 #define PORT_PWM        9002    // Out
@@ -98,17 +209,56 @@ static char simulator_ip[32] = "127.0.0.1";
 
 int targetParseArgs(int argc, char * argv[])
 {
-    //The first argument should be target IP.
-    if (argc > 1) {
-        strcpy(simulator_ip, argv[1]);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Betaflight SITL\n");
+            printf("Usage: %s [options]\n", argv[0]);
+            printf("Options:\n");
+            printf("  --ip <address>     Simulator IP address (default: %s)\n", simulator_ip);
+#ifdef CONFIG_IN_FILE
+            printf("  --config <file>    Load CLI config file, save to EEPROM, and exit\n");
+#endif
+            printf("  --gpx              Write GPS track to sitl_track.gpx\n");
+            printf("  --help, -h         Show this help message\n");
+            exit(0);
+#ifdef CONFIG_IN_FILE
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            configFilePath = argv[++i];
+#endif
+        } else if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) {
+            strncpy(simulator_ip, argv[++i], sizeof(simulator_ip) - 1);
+            simulator_ip[sizeof(simulator_ip) - 1] = '\0';
+        } else if (strcmp(argv[i], "--gpx") == 0) {
+            gpxEnabled = true;
+        } else {
+            fprintf(stderr, "[SITL] Unknown argument: %s (use --help for usage)\n", argv[i]);
+            exit(1);
+        }
     }
+
+#ifdef CONFIG_IN_FILE
+    if (configFilePath) {
+        FILE *fp = fopen(configFilePath, "r");
+        if (!fp) {
+            fprintf(stderr, "[SITL] Config file not found: %s\n", configFilePath);
+            exit(1);
+        }
+        fclose(fp);
+        printf("[SITL] Config file: %s (will load, save to EEPROM, and exit)\n", configFilePath);
+    }
+#endif
 
     printf("[SITL] The SITL will output to IP %s:%d (Gazebo) and %s:%d (RealFlightBridge)\n",
            simulator_ip, PORT_PWM, simulator_ip, PORT_PWM_RAW);
     return 0;
 }
 
-int timeval_sub(struct timespec *result, struct timespec *x, struct timespec *y);
+#ifdef CONFIG_IN_FILE
+const char *targetGetConfigFile(void)
+{
+    return configFilePath;
+}
+#endif
 
 int lockMainPID(void)
 {
@@ -128,15 +278,13 @@ static void updateState(const fdm_packet* pkt)
 {
     static double last_timestamp = 0; // in seconds
     static uint64_t last_realtime = 0; // in uS
-    static struct timespec last_ts; // last packet
-
-    struct timespec now_ts;
-    clock_gettime(CLOCK_MONOTONIC, &now_ts);
 
     const uint64_t realtime_now = micros64_real();
-    if (realtime_now > last_realtime + 500*1e3) { // 500ms timeout
+    if (!last_realtime || realtime_now > last_realtime + 500*1e3) { // 500ms timeout
         last_timestamp = pkt->timestamp;
         last_realtime = realtime_now;
+        simRate = 1.0;
+        sitlRateEstimatorReset(&simRateEstimator);
         sendMotorUpdate();
         return;
     }
@@ -147,20 +295,80 @@ static void updateState(const fdm_packet* pkt)
     }
 
     int16_t x,y,z;
-    x = constrain(-pkt->imu_linear_acceleration_xyz[0] * ACC_SCALE, -32767, 32767);
-    y = constrain(-pkt->imu_linear_acceleration_xyz[1] * ACC_SCALE, -32767, 32767);
-    z = constrain(-pkt->imu_linear_acceleration_xyz[2] * ACC_SCALE, -32767, 32767);
+    // See sitlAccBodyFromSim() for the frame conversion.
+    double accX, accY, accZ;
+    sitlAccBodyFromSim(pkt->imu_linear_acceleration_xyz, ENABLE_GAZEBO_BRIDGE, &accX, &accY, &accZ);
+    x = constrain(accX * ACC_SCALE, -32767, 32767);
+    y = constrain(accY * ACC_SCALE, -32767, 32767);
+    z = constrain(accZ * ACC_SCALE, -32767, 32767);
     virtualAccSet(virtualAccDev, x, y, z);
-//    printf("[acc]%lf,%lf,%lf\n", pkt->imu_linear_acceleration_xyz[0], pkt->imu_linear_acceleration_xyz[1], pkt->imu_linear_acceleration_xyz[2]);
 
-    x = constrain(pkt->imu_angular_velocity_rpy[0] * GYRO_SCALE * RAD2DEG, -32767, 32767);
-    y = constrain(-pkt->imu_angular_velocity_rpy[1] * GYRO_SCALE * RAD2DEG, -32767, 32767);
-    z = constrain(-pkt->imu_angular_velocity_rpy[2] * GYRO_SCALE * RAD2DEG, -32767, 32767);
+    // Map simulator IMU angular velocity (FRD sensor frame) onto Betaflight gyro
+    // axes; see sitlGyroBodyFromSim() for the frame conversion.
+    double gyroRoll, gyroPitch, gyroYaw;
+    sitlGyroBodyFromSim(pkt->imu_angular_velocity_rpy, &gyroRoll, &gyroPitch, &gyroYaw);
+    x = constrain(gyroRoll  * GYRO_SCALE * RAD2DEG, -32767, 32767);
+    y = constrain(gyroPitch * GYRO_SCALE * RAD2DEG, -32767, 32767);
+    z = constrain(gyroYaw   * GYRO_SCALE * RAD2DEG, -32767, 32767);
     virtualGyroSet(virtualGyroDev, x, y, z);
-//    printf("[gyr]%lf,%lf,%lf\n", pkt->imu_angular_velocity_rpy[0], pkt->imu_angular_velocity_rpy[1], pkt->imu_angular_velocity_rpy[2]);
+#if ENABLE_GAZEBO_BRIDGE
+    // Gazebo plugin doesn't fill pkt->pressure; derive from altitude using the
+    // standard atmosphere model: P = 101325 * (1 - 2.25577e-5 * h)^5.25588
+    const double altMeters = pkt->position_xyz[2];
+    const int32_t pressure = (int32_t)(101325.0 * pow(1.0 - 2.25577e-5 * altMeters, 5.25588));
+    virtualBaroSet(pressure, 2500);
+#else
+    // Legacy bridges (X-Plane, RealFlight) supply pressure directly in fdm_packet
+    virtualBaroSet((int32_t)pkt->pressure, 2500);
+#endif
+    // Reconstruct the body-to-world (NWU) attitude quaternion from the packet.
+    // Consumed by the direct-attitude path and by the virtual mag feed, which
+    // must use the same rotation or mag fusion fights the fed attitude.
+#if ENABLE_GAZEBO_BRIDGE
+    // See sitlGazeboAttitudeQuat() for the frame conversion. The Euler display
+    // and every rMat vector consumer (position estimator, mag fusion) then agree
+    // at any heading.
+    float att[4];
+    sitlGazeboAttitudeQuat(pkt->imu_orientation_quat, att);
+    const float attQw = att[0];
+    const float attQx = att[1];
+    const float attQy = att[2];
+    const float attQz = att[3];
+#else
+    // Legacy bridges send the body-to-world quaternion directly
+    const float attQw = pkt->imu_orientation_quat[0];
+    const float attQx = pkt->imu_orientation_quat[1];
+    const float attQy = pkt->imu_orientation_quat[2];
+    const float attQz = pkt->imu_orientation_quat[3];
+#endif
 
-    // temperature in 0.01 C = 25 deg
-    virtualBaroSet(pkt->pressure, 2500);
+#if defined(USE_VIRTUAL_MAG)
+    {
+        // Synthetic earth field, NWU, 4096 counts: 60° inclination and 2° east
+        // declination so every body component is generically nonzero
+        // (compassEnabledAndCalibrated requires nonzero x, y and z). The 2°
+        // heading bias is negligible against scenario tolerances; the vertical
+        // component is ignored by imuCalcMagErr's horizontal projection.
+        static const float fieldN = 2046.8f;
+        static const float fieldW = -71.5f;
+        static const float fieldU = -3547.2f;
+        // v_body = R(q)^T * v_world
+        const float r00 = 1.0f - 2.0f * (attQy * attQy + attQz * attQz);
+        const float r01 = 2.0f * (attQx * attQy - attQw * attQz);
+        const float r02 = 2.0f * (attQx * attQz + attQw * attQy);
+        const float r10 = 2.0f * (attQx * attQy + attQw * attQz);
+        const float r11 = 1.0f - 2.0f * (attQx * attQx + attQz * attQz);
+        const float r12 = 2.0f * (attQy * attQz - attQw * attQx);
+        const float r20 = 2.0f * (attQx * attQz - attQw * attQy);
+        const float r21 = 2.0f * (attQy * attQz + attQw * attQx);
+        const float r22 = 1.0f - 2.0f * (attQx * attQx + attQy * attQy);
+        const float magX = r00 * fieldN + r10 * fieldW + r20 * fieldU;
+        const float magY = r01 * fieldN + r11 * fieldW + r21 * fieldU;
+        const float magZ = r02 * fieldN + r12 * fieldW + r22 * fieldU;
+        virtualMagSet(lrintf(magX), lrintf(magY), lrintf(magZ));
+    }
+#endif
+
 #if !defined(USE_IMU_CALC)
 #if defined(SET_IMU_FROM_EULER)
     // set from Euler
@@ -188,7 +396,7 @@ static void updateState(const fdm_packet* pkt)
     zf = atan2(t3, t4) * RAD2DEG;
     imuSetAttitudeRPY(xf, -yf, zf); // yes! pitch was inverted!!
 #else
-    imuSetAttitudeQuat(pkt->imu_orientation_quat[0], pkt->imu_orientation_quat[1], pkt->imu_orientation_quat[2], pkt->imu_orientation_quat[3]);
+    imuSetAttitudeQuat(attQw, attQx, attQy, attQz);
 #endif
 #endif
 
@@ -196,37 +404,101 @@ static void updateState(const fdm_packet* pkt)
     const double longitude = pkt->position_xyz[0];
     const double latitude = pkt->position_xyz[1];
     const double altitude = pkt->position_xyz[2];
+
+
+#if ENABLE_GAZEBO_BRIDGE
+    // Gazebo Harmonic's SphericalFromLocalPosition inverts horizontal position
+    // deltas: moving East in the ENU world frame produces DECREASING longitude,
+    // and moving North produces DECREASING latitude. Mirror the GPS position
+    // around the initial origin to correct this 180° horizontal inversion.
+    // Assumes the first FDM packet arrives while the vehicle is at its spawn
+    // position; attach the simulator before starting the world to guarantee
+    // this. A cleaner fix is to have the Gazebo plugin pass the world origin
+    // in fdm_packet — left as a follow-up.
+    static double originLat = 0, originLon = 0;
+    static bool gpsOriginSet = false;
+    if (!gpsOriginSet) {
+        originLat = latitude;
+        originLon = longitude;
+        gpsOriginSet = true;
+    }
+    const double correctedLat = 2.0 * originLat - latitude;
+    const double correctedLon = 2.0 * originLon - longitude;
+#else
+    const double correctedLat = latitude;
+    const double correctedLon = longitude;
+#endif
+
     const double speed = sqrt(sq(pkt->velocity_xyz[0]) + sq(pkt->velocity_xyz[1]));
     const double speed3D = sqrt(sq(pkt->velocity_xyz[0]) + sq(pkt->velocity_xyz[1]) + sq(pkt->velocity_xyz[2]));
+    // Plugin provides ENU velocity when spherical coords configured: [0]=East, [1]=North.
+    // Course = atan2(East, North) gives standard aviation bearing from North, clockwise.
     double course = atan2(pkt->velocity_xyz[0], pkt->velocity_xyz[1]) * RAD2DEG;
     if (course < 0.0) {
         course += 360.0;
     }
-    setVirtualGPS(latitude, longitude, altitude, speed, speed3D, course);
+    // velocity_xyz is ENU: NED velN = [1], velE = [0], velD = -[2]
+    // Out-of-range lat/lon is a test-harness sentinel for GPS loss: skip the
+    // update so the virtual GPS goes stale. Kept as a range check because
+    // -ffast-math folds isnan() to false. Real bridges send valid coordinates.
+    if (fabs(latitude) <= 90.0 && fabs(longitude) <= 180.0) {
+        setVirtualGPS(correctedLat, correctedLon, altitude, speed, speed3D, course,
+                      pkt->velocity_xyz[1], pkt->velocity_xyz[0], -pkt->velocity_xyz[2]);
+    }
+
+    if (gpxEnabled) {
+        static uint64_t lastGpxTimeUs = 0;
+        if (realtime_now - lastGpxTimeUs >= 1000000) {
+            lastGpxTimeUs = realtime_now;
+            gpxTrackWrite(correctedLat, correctedLon, altitude);
+        }
+    }
 #endif
 
-#if defined(SIMULATOR_IMU_SYNC)
+#if ENABLE_SIMULATOR_IMU_SYNC
     imuSetHasNewData(deltaSim*1e6);
     imuUpdateAttitude(micros());
 #endif
 
-    if (deltaSim < 0.02 && deltaSim > 0) { // simulator should run faster than 50Hz
-//        simRate = simRate * 0.5 + (1e6 * deltaSim / (realtime_now - last_realtime)) * 0.5;
-        struct timespec out_ts;
-        timeval_sub(&out_ts, &now_ts, &last_ts);
-        simRate = deltaSim / (out_ts.tv_sec + 1e-9*out_ts.tv_nsec);
-    }
-//    printf("simRate = %lf, millis64 = %lu, millis64_real = %lu, deltaSim = %lf\n", simRate, millis64(), millis64_real(), deltaSim*1e6);
+    const double deltaReal = (realtime_now - last_realtime) * 1e-6;
+    sitlRateEstimatorUpdate(&simRateEstimator, deltaSim, deltaReal, &simRate);
 
     last_timestamp = pkt->timestamp;
-    last_realtime = micros64_real();
+    last_realtime = realtime_now;
 
-    last_ts.tv_sec = now_ts.tv_sec;
-    last_ts.tv_nsec = now_ts.tv_nsec;
+    // Periodic status (about 1 Hz)
+    static uint64_t lastDebugTimeUs = 0;
+    if (realtime_now - lastDebugTimeUs >= 1000000) {
+        lastDebugTimeUs = realtime_now;
+
+        const armingDisableFlags_e flags = getArmingDisableFlags();
+        if (flags) {
+            printf("[SITL] t=%dms Arming disabled:", (int)millis());
+            for (unsigned i = 0; i < ARMING_DISABLE_FLAGS_COUNT; i++) {
+                const armingDisableFlags_e flag = (1 << i);
+                if (flags & flag) {
+                    printf(" %s", getArmingDisableFlagName(flag));
+                }
+            }
+            printf("\n");
+        }
+
+#if defined(USE_GPS)
+        printf("[SITL] t=%dms  spd=%.2fm/s  pos=(%d,%d)  alt=%.2fm  att=(%.1f,%.1f,%.1f)",
+            (int)millis(),
+            (double)gpsSol.groundSpeed * 0.01,
+            gpsSol.llh.lat, gpsSol.llh.lon,
+            (double)getAltitudeCm() * 0.01,
+            (double)attitude.values.roll * 0.1,
+            (double)attitude.values.pitch * 0.1,
+            (double)attitude.values.yaw * 0.1);
+        printf("\n");
+#endif
+    }
 
     pthread_mutex_unlock(&updateLock); // can send PWM output now
 
-#if defined(SIMULATOR_GYROPID_SYNC)
+#if ENABLE_SIMULATOR_GYROPID_SYNC
     pthread_mutex_unlock(&mainLoopLock); // can run main loop
 #endif
 }
@@ -251,18 +523,6 @@ static void* udpThread(void* data)
     return NULL;
 }
 
-static float readRCSITL(const rxRuntimeState_t *rxRuntimeState, uint8_t channel)
-{
-    UNUSED(rxRuntimeState);
-    return rcPkt.channels[channel];
-}
-
-static uint8_t rxRCFrameStatus(rxRuntimeState_t *rxRuntimeState)
-{
-    UNUSED(rxRuntimeState);
-    return RX_FRAME_COMPLETE;
-}
-
 static void *udpRCThread(void *data)
 {
     UNUSED(data);
@@ -276,13 +536,9 @@ static void *udpRCThread(void *data)
                     rcPkt.channels[0], rcPkt.channels[1],rcPkt.channels[2],rcPkt.channels[3],
                     rcPkt.channels[4], rcPkt.channels[5],rcPkt.channels[6],rcPkt.channels[7]);
 
-                rxRuntimeState.channelCount = SIMULATOR_MAX_RC_CHANNELS;
-                rxRuntimeState.rcReadRawFn = readRCSITL;
-                rxRuntimeState.rcFrameStatusFn = rxRCFrameStatus;
-
-                rxRuntimeState.rxProvider = RX_PROVIDER_UDP;
                 rc_received = true;
             }
+            rxUpdateUdpChannels(rcPkt.channels, SIMULATOR_MAX_RC_CHANNELS);
         }
     }
 
@@ -314,6 +570,9 @@ void systemInit(void)
 
     clock_gettime(CLOCK_MONOTONIC, &start_time);
     printf("[system]Init...\n");
+
+    // Close the GPX track file cleanly on exit
+    atexit(gpxTrackClose);
 
     SystemCoreClock = 500 * 1e6; // virtual 500MHz
 
@@ -503,29 +762,6 @@ void delay(uint32_t ms)
     }
 }
 
-// Subtract the ‘struct timespec’ values X and Y,  storing the result in RESULT.
-// Return 1 if the difference is negative, otherwise 0.
-// result = x - y
-// from: http://www.gnu.org/software/libc/manual/html_node/Elapsed-Time.html
-int timeval_sub(struct timespec *result, struct timespec *x, struct timespec *y)
-{
-    unsigned int s_carry = 0;
-    unsigned int ns_carry = 0;
-    // Perform the carry for the later subtraction by updating y.
-    if (x->tv_nsec < y->tv_nsec) {
-        int nsec = (y->tv_nsec - x->tv_nsec) / 1000000000 + 1;
-        ns_carry += 1000000000 * nsec;
-        s_carry += nsec;
-    }
-
-    // Compute the time remaining to wait. tv_usec is certainly positive.
-    result->tv_sec = x->tv_sec - y->tv_sec - s_carry;
-    result->tv_nsec = x->tv_nsec - y->tv_nsec + ns_carry;
-
-    // Return 1 if result is negative.
-    return x->tv_sec < y->tv_sec;
-}
-
 // PWM part
 static pwmOutputPort_t servos[MAX_SUPPORTED_SERVOS];
 
@@ -565,8 +801,6 @@ static void pwmDisableMotors(void)
 
 static void pwmWriteMotor(uint8_t index, float value)
 {
-    if (pthread_mutex_trylock(&updateLock) != 0) return;
-
     if (index < MAX_SUPPORTED_MOTORS) {
         motorsPwm[index] = value - idlePulse;
     }
@@ -574,8 +808,6 @@ static void pwmWriteMotor(uint8_t index, float value)
     if (index < pwmRawPkt.motorCount) {
         pwmRawPkt.pwm_output_raw[index] = value;
     }
-
-    pthread_mutex_unlock(&updateLock); // can send PWM output now
 }
 
 static void pwmWriteMotorInt(uint8_t index, uint16_t value)
@@ -598,15 +830,13 @@ static void pwmCompleteMotorUpdate(void)
         outScale = 500.0;
     }
 
-    pwmPkt.motor_speed[3] = motorsPwm[0] / outScale;
-    pwmPkt.motor_speed[0] = motorsPwm[1] / outScale;
-    pwmPkt.motor_speed[1] = motorsPwm[2] / outScale;
-    pwmPkt.motor_speed[2] = motorsPwm[3] / outScale;
+    for (int i = 0; i < 4; i++) {
+        pwmPkt.motor_speed[i] = motorsPwm[i] / outScale;
+    }
 
     // get one "fdm_packet" can only send one "servo_packet"!!
     if (pthread_mutex_trylock(&updateLock) != 0) return;
     udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
-//    printf("[pwm]%u:%u,%u,%u,%u\n", idlePulse, motorsPwm[0], motorsPwm[1], motorsPwm[2], motorsPwm[3]);
     udpSend(&pwmRawLink, &pwmRawPkt, sizeof(servo_packet_raw));
 }
 
@@ -708,18 +938,25 @@ void configUnlock(void)
     loadEEPROMFromFile();
 }
 
-void configLock(void)
+configStreamerResult_e configLock(void)
 {
-    // flush & close
-    if (eepromFd != NULL) {
-        fseek(eepromFd, 0, SEEK_SET);
-        fwrite(eepromData, 1, sizeof(eepromData), eepromFd);
-        fclose(eepromFd);
-        eepromFd = NULL;
-        printf("[FLASH_Lock] saved '%s'\n", EEPROM_FILENAME);
-    } else {
+    if (eepromFd == NULL) {
         fprintf(stderr, "[FLASH_Lock] eeprom is not unlocked\n");
+        return CONFIG_RESULT_FAILURE;
     }
+
+    const bool writeOk = fseek(eepromFd, 0, SEEK_SET) == 0 &&
+        fwrite(eepromData, 1, sizeof(eepromData), eepromFd) == sizeof(eepromData);
+    const int closeResult = fclose(eepromFd);
+    eepromFd = NULL;
+
+    if (!writeOk || closeResult != 0) {
+        fprintf(stderr, "[FLASH_Lock] failed to save '%s'\n", EEPROM_FILENAME);
+        return CONFIG_RESULT_FAILURE;
+    }
+
+    printf("[FLASH_Lock] saved '%s'\n", EEPROM_FILENAME);
+    return CONFIG_RESULT_SUCCESS;
 }
 
 configStreamerResult_e configWriteWord(uintptr_t address, config_streamer_buffer_type_t *buffer)
@@ -784,8 +1021,17 @@ bool usbCableIsInserted(void)
     return false;
 }
 
-const mcuTypeInfo_t *getMcuTypeInfo(void)
+bool usbCableIsActive(void)
 {
-    static const mcuTypeInfo_t info = { .id = MCU_TYPE_SIMULATOR, .name = "SIMULATOR" };
-    return &info;
+    return false;
+}
+
+void EXTIInit(void)
+{
+    // NOOP
+}
+
+void uartPinConfigure(const serialPinConfig_t *pSerialPinConfig)
+{
+    UNUSED(pSerialPinConfig);
 }

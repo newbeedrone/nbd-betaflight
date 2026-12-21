@@ -35,24 +35,16 @@
 
 #include "common/utils.h"
 
-#include "drivers/dma.h"
-#include "drivers/dma_reqmap.h"
 #include "drivers/io.h"
 #include "drivers/light_led.h"
 #include "drivers/sdcard.h"
+#include "drivers/sdcard_standard.h"
 #include "drivers/sdmmc_sdio.h"
+#include "drivers/system.h"
 #include "drivers/usb_msc.h"
 
 #include "pg/pg.h"
 #include "pg/sdcard.h"
-#include "pg/sdio.h"
-
-#ifdef USE_HAL_DRIVER
-#include "usbd_msc.h"
-#else
-#include "usbd_msc_mem.h"
-#include "usbd_msc_core.h"
-#endif
 
 #include "usbd_storage.h"
 
@@ -74,15 +66,9 @@
 
 static int8_t STORAGE_Init (uint8_t lun);
 
-#ifdef USE_HAL_DRIVER
 static int8_t STORAGE_GetCapacity (uint8_t lun,
                            uint32_t *block_num,
-                           uint16_t *block_size);
-#else
-static int8_t STORAGE_GetCapacity (uint8_t lun,
-                           uint32_t *block_num,
-                           uint32_t *block_size);
-#endif
+                           usbd_msc_block_size_t *block_size);
 
 static int8_t  STORAGE_IsReady (uint8_t lun);
 
@@ -108,11 +94,7 @@ static uint8_t  STORAGE_Inquirydata[] = {//36
     0x80,
     0x02,
     0x02,
-#ifdef USE_HAL_DRIVER
-    (STANDARD_INQUIRY_DATA_LEN - 5),
-#else
-    (USBD_STD_INQUIRY_LENGTH - 5),
-#endif
+    (USBD_MSC_INQUIRY_DATA_LEN - 5),
     0x00,
     0x00,
     0x00,
@@ -122,8 +104,7 @@ static uint8_t  STORAGE_Inquirydata[] = {//36
     '0', '.', '0' ,'1',                     /* Version      : 4 Bytes */
 };
 
-#ifdef USE_HAL_DRIVER
-USBD_StorageTypeDef USBD_MSC_MICRO_SDIO_fops =
+USBD_MSC_StorageType USBD_MSC_MICRO_SDIO_fops =
 {
     STORAGE_Init,
     STORAGE_GetCapacity,
@@ -134,19 +115,6 @@ USBD_StorageTypeDef USBD_MSC_MICRO_SDIO_fops =
     STORAGE_GetMaxLun,
     (int8_t*)STORAGE_Inquirydata,
 };
-#else
-USBD_STORAGE_cb_TypeDef USBD_MSC_MICRO_SDIO_fops =
-{
-    STORAGE_Init,
-    STORAGE_GetCapacity,
-    STORAGE_IsReady,
-    STORAGE_IsWriteProtected,
-    STORAGE_Read,
-    STORAGE_Write,
-    STORAGE_GetMaxLun,
-    (int8_t*)STORAGE_Inquirydata,
-};
-#endif
 
 /*******************************************************************************
 * Function Name  : Read_Memory
@@ -165,17 +133,7 @@ static int8_t STORAGE_Init (uint8_t lun)
     UNUSED(lun);
     LED0_OFF;
 
-#ifdef USE_DMA_SPEC
-    const dmaChannelSpec_t *dmaChannelSpec = dmaGetChannelSpecByPeripheral(DMA_PERIPH_SDIO, 0, sdioConfig()->dmaopt);
-
-    if (!dmaChannelSpec || !SD_Initialize_LL((DMA_ARCH_TYPE *)dmaChannelSpec->ref)) {
-#else
-#if defined(STM32H7) // H7 uses IDMA
-    if (!SD_Initialize_LL(0)) {
-#else
-    if (!SD_Initialize_LL(SDCARD_SDIO_DMA_OPT)) {
-#endif
-#endif // USE_DMA_SPEC
+    if (!mscSdioInitDma()) {
         return 1;
     }
 
@@ -198,11 +156,7 @@ static int8_t STORAGE_Init (uint8_t lun)
 * Output         : None.
 * Return         : None.
 *******************************************************************************/
-#ifdef USE_HAL_DRIVER
-static int8_t STORAGE_GetCapacity (uint8_t lun, uint32_t *block_num, uint16_t *block_size)
-#else
-static int8_t STORAGE_GetCapacity (uint8_t lun, uint32_t *block_num, uint32_t *block_size)
-#endif
+static int8_t STORAGE_GetCapacity (uint8_t lun, uint32_t *block_num, usbd_msc_block_size_t *block_size)
 {
     UNUSED(lun);
     if (!sdcard_isInserted()) {
@@ -252,6 +206,30 @@ static int8_t  STORAGE_IsWriteProtected (uint8_t lun)
 * Output         : None.
 * Return         : None.
 *******************************************************************************/
+static int8_t storageWaitForTransfer(SD_Error_t (*check)(void), uint32_t timeoutMs)
+{
+    SD_Error_t result;
+    do {
+        result = check();
+    } while (result == SD_BUSY);
+    if (result != SD_OK) {
+        return -1;
+    }
+
+    const uint32_t start = getCycleCounter();
+    const uint32_t timeout = clockMicrosToCycles(timeoutMs * 1000U);
+    do {
+        if (!sdcard_isInserted()) {
+            return -1;
+        }
+        if (SD_GetState()) {
+            mscSetActive();
+            return 0;
+        }
+    } while (getCycleCounter() - start < timeout);
+    return -1;
+}
+
 static int8_t STORAGE_Read (uint8_t lun,
                  uint8_t *buf,
                  uint32_t blk_addr,
@@ -263,10 +241,7 @@ static int8_t STORAGE_Read (uint8_t lun,
     }
     //buf should be 32bit aligned, but usually is so we don't do byte alignment
     if (SD_ReadBlocks_DMA(blk_addr, (uint32_t*) buf, 512, blk_len) == 0) {
-        while (SD_CheckRead());
-        while(SD_GetState() == false);
-        mscSetActive();
-        return 0;
+        return storageWaitForTransfer(SD_CheckRead, SDCARD_TIMEOUT_READ_MSEC);
     }
     return -1;
 }
@@ -288,10 +263,7 @@ static int8_t STORAGE_Write (uint8_t lun,
     }
     //buf should be 32bit aligned, but usually is so we don't do byte alignment
     if (SD_WriteBlocks_DMA(blk_addr, (uint32_t*) buf, 512, blk_len) == 0) {
-        while (SD_CheckWrite());
-        while(SD_GetState() == false);
-        mscSetActive();
-        return 0;
+        return storageWaitForTransfer(SD_CheckWrite, SDCARD_TIMEOUT_WRITE_MSEC);
     }
     return -1;
 }

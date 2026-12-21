@@ -23,6 +23,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+// Platforms without a software bootloader entry contract can disable it.
+#ifndef PLATFORM_SUPPORTS_SOFTWARE_BOOTLOADER
+#define PLATFORM_SUPPORTS_SOFTWARE_BOOTLOADER 1
+#endif
+
 void systemInit(void);
 
 typedef enum {
@@ -86,7 +91,7 @@ void enableGPIOPowerUsageAndNoiseReductions(void);
 // current crystal frequency - 8 or 12MHz
 
 extern uint32_t hse_value;
-extern uint32_t cachedRccCsrValue;
+extern uint32_t cachedResetFlags;
 
 typedef void extiCallbackHandlerFunc(void);
 

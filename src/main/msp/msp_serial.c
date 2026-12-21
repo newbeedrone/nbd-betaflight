@@ -35,6 +35,7 @@
 #include "drivers/system.h"
 
 #include "io/displayport_msp.h"
+#include "io/serial_feature_map.h"
 
 #include "msp/msp.h"
 
@@ -42,7 +43,7 @@
 
 #include "pg/msp.h"
 
-static mspPort_t mspPorts[MAX_MSP_PORT_COUNT];
+static mspPort_t mspPorts[MSP_PORT_COUNT];
 
 static void resetMspPort(mspPort_t *mspPortToReset, serialPort_t *serialPort, bool sharedWithTelemetry)
 {
@@ -53,41 +54,98 @@ static void resetMspPort(mspPort_t *mspPortToReset, serialPort_t *serialPort, bo
     mspPortToReset->descriptor = mspDescriptorAlloc();
 }
 
+static portOptions_e mspSerialPortOptions(serialPortIdentifier_e identifier)
+{
+    portOptions_e options = SERIAL_NOT_INVERTED;
+
+    if (mspConfig()->halfDuplex) {
+        options |= SERIAL_BIDIR;
+    } else if (serialType(identifier) == SERIALTYPE_UART
+               || serialType(identifier) == SERIALTYPE_LPUART
+               || serialType(identifier) == SERIALTYPE_PIOUART) {
+#if !ENABLE_SERIAL_SKIP_CHECK_TX
+        options |= SERIAL_CHECK_TX;
+#endif
+    }
+
+    return options;
+}
+
+/*
+ * AUTO is offered by the baud lookup table but means nothing to MSP, and it
+ * would open the port at zero, taking the link with it.
+ */
+static uint32_t mspSerialBaudRate(uint8_t baud)
+{
+    if (baud == BAUD_AUTO || baud >= BAUD_COUNT) {
+        baud = serialDefaultPortBaud(SERIAL_BAUD_MSP);
+    }
+
+    return baudRates[baud];
+}
+
+static void mspSerialOpenPort(unsigned *portIndex, serialPortIdentifier_e identifier, uint8_t baud)
+{
+    while (*portIndex < ARRAYLEN(mspPorts) && mspPorts[*portIndex].port) {
+        (*portIndex)++;
+    }
+    if (*portIndex >= ARRAYLEN(mspPorts)) {
+        return;
+    }
+
+    serialPort_t *serialPort = openSerialPort(identifier, FUNCTION_MSP, NULL, NULL,
+                                              mspSerialBaudRate(baud), MODE_RXTX, mspSerialPortOptions(identifier));
+    if (!serialPort) {
+        return;
+    }
+
+    const bool sharedWithTelemetry = isSerialPortShared(identifier, FUNCTION_MSP, TELEMETRY_PORT_FUNCTIONS_MASK);
+    resetMspPort(&mspPorts[*portIndex], serialPort, sharedWithTelemetry);
+
+    (*portIndex)++;
+}
+
+#if IMPLIED_MSP_PORT_COUNT > 0
+static bool mspSerialPortIsOpen(serialPortIdentifier_e identifier)
+{
+    for (const mspPort_t *mspPort = mspPorts; mspPort < ARRAYEND(mspPorts); mspPort++) {
+        if (mspPort->port && mspPort->port->identifier == identifier) {
+            return true;
+        }
+    }
+
+    return false;
+}
+#endif
+
 void mspSerialAllocatePorts(void)
 {
-    uint8_t portIndex = 0;
-    const serialPortConfig_t *portConfig = findSerialPortConfig(FUNCTION_MSP);
-    while (portConfig && portIndex < ARRAYLEN(mspPorts)) {
-        mspPort_t *mspPort = &mspPorts[portIndex];
+    unsigned portIndex = 0;
 
-        if (mspPort->port) {
-            portIndex++;
+    for (unsigned slot = 0; slot < MAX_MSP_PORT_COUNT; slot++) {
+        const serialPortIdentifier_e identifier = mspConfig()->msp_uart[slot];
+        if (identifier == SERIAL_PORT_NONE) {
             continue;
         }
 
-        portOptions_e options = SERIAL_NOT_INVERTED;
-
-        if (mspConfig()->halfDuplex) {
-            options |= SERIAL_BIDIR;
-        } else if (serialType(portConfig->identifier) == SERIALTYPE_UART
-                   || serialType(portConfig->identifier) == SERIALTYPE_LPUART
-                   || serialType(portConfig->identifier) == SERIALTYPE_PIOUART) {
-            // TODO: SERIAL_CHECK_TX is broken on F7, disable it until it is fixed
-#if !defined(STM32F7) || defined(USE_F7_CHECK_TX)
-            options |= SERIAL_CHECK_TX;
-#endif
-        }
-
-        serialPort_t *serialPort = openSerialPort(portConfig->identifier, FUNCTION_MSP, NULL, NULL, baudRates[portConfig->msp_baudrateIndex], MODE_RXTX, options);
-        if (serialPort) {
-            bool sharedWithTelemetry = isSerialPortShared(portConfig, FUNCTION_MSP, TELEMETRY_PORT_FUNCTIONS_MASK);
-            resetMspPort(mspPort, serialPort, sharedWithTelemetry);
-
-            portIndex++;
-        }
-
-        portConfig = findNextSerialPortConfig(FUNCTION_MSP);
+        mspSerialOpenPort(&portIndex, identifier, mspConfig()->msp_baud[slot]);
     }
+
+#if IMPLIED_MSP_PORT_COUNT > 0
+    serialPortIdentifier_e impliedPorts[IMPLIED_MSP_PORT_COUNT];
+    const unsigned impliedPortCount = serialImpliedMspPorts(impliedPorts, ARRAYLEN(impliedPorts));
+
+    for (unsigned i = 0; i < impliedPortCount; i++) {
+        // The user is free to put MSP on the same port as well, in which case it
+        // is already open and the feature is already heard.  A native serial
+        // sensor claims its UART in sensorsAutodetect() and never reaches here.
+        if (mspSerialPortIsOpen(impliedPorts[i])) {
+            continue;
+        }
+
+        mspSerialOpenPort(&portIndex, impliedPorts[i], serialDefaultPortBaud(SERIAL_BAUD_MSP));
+    }
+#endif
 }
 
 void mspSerialReleasePortIfAllocated(serialPort_t *serialPort)
@@ -261,11 +319,16 @@ static void mspSerialProcessReceivedPacketData(mspPort_t *mspPort, uint8_t c)
             mspPort->checksum2 = crc8_dvb_s2(mspPort->checksum2, c);
             if (mspPort->offset == sizeof(mspHeaderV2_t)) {
                 mspHeaderV2_t * hdrv2 = (mspHeaderV2_t *)&mspPort->inBuf[0];
-                mspPort->dataSize = hdrv2->size;
-                mspPort->cmdMSP = hdrv2->cmd;
-                mspPort->cmdFlags = hdrv2->flags;
-                mspPort->offset = 0;                // re-use buffer
-                mspPort->packetState = mspPort->dataSize > 0 ? MSP_PAYLOAD_V2_NATIVE : MSP_CHECKSUM_V2_NATIVE;
+                // verify length
+                if (hdrv2->size > MSP_PORT_INBUF_SIZE) {
+                    mspPort->packetState = MSP_IDLE;
+                } else {
+                    mspPort->dataSize = hdrv2->size;
+                    mspPort->cmdMSP = hdrv2->cmd;
+                    mspPort->cmdFlags = hdrv2->flags;
+                    mspPort->offset = 0;                // re-use buffer
+                    mspPort->packetState = mspPort->dataSize > 0 ? MSP_PAYLOAD_V2_NATIVE : MSP_CHECKSUM_V2_NATIVE;
+                }
             }
             break;
 
@@ -447,12 +510,20 @@ static void mspProcessPendingRequest(mspPort_t * mspPort)
 
     switch(mspPort->pendingRequest) {
     case MSP_PENDING_BOOTLOADER_ROM:
+#if PLATFORM_SUPPORTS_SOFTWARE_BOOTLOADER
         systemResetToBootloader(BOOTLOADER_REQUEST_ROM);
+#else
+        mspPort->pendingRequest = MSP_PENDING_NONE;
+#endif
         break;
 
 #if defined(USE_FLASH_BOOT_LOADER)
     case MSP_PENDING_BOOTLOADER_FLASH:
+#if PLATFORM_SUPPORTS_SOFTWARE_BOOTLOADER
         systemResetToBootloader(BOOTLOADER_REQUEST_FLASH);
+#else
+        mspPort->pendingRequest = MSP_PENDING_NONE;
+#endif
         break;
 #endif
 
@@ -521,6 +592,21 @@ static void mspProcessPacket(mspPort_t *mspPort, mspProcessCommandFnPtr mspProce
  *
  * Called periodically by the scheduler.
  */
+// A peripheral MSP port has a device streaming on it — the goggles on the
+// display port UART, an MSP VTX, an MSP-transport sensor.  Its bytes are never
+// configurator input, so they must not read as CLI entry, a reboot request, or
+// configurator activity.
+static bool mspPortIsPeripheral(serialPortIdentifier_e identifier)
+{
+#ifdef USE_MSP_DISPLAYPORT
+    if (identifier == displayPortMspGetSerial()) {
+        return true;
+    }
+#endif
+
+    return serialSynthesizeFunctionMask(identifier) & (FUNCTION_VTX_MSP | FUNCTION_LIDAR);
+}
+
 void mspSerialProcess(mspEvaluateNonMspData_e evaluateNonMspData, mspProcessCommandFnPtr mspProcessCommandFn, mspProcessReplyFnPtr mspProcessReplyFn)
 {
     for (mspPort_t *mspPort = mspPorts; mspPort < ARRAYEND(mspPorts); mspPort++) {
@@ -530,23 +616,19 @@ void mspSerialProcess(mspEvaluateNonMspData_e evaluateNonMspData, mspProcessComm
 
         // whilst port is idle, poll incoming until portState changes or no more bytes
         while (mspPort->portState == PORT_IDLE && serialRxBytesWaiting(mspPort->port)) {
-
-            // There are bytes incoming - abort pending request
             mspPort->lastActivityMs = millis();
-            mspPort->pendingRequest = MSP_PENDING_NONE;
-
             const uint8_t c = serialRead(mspPort->port);
             if (c == '$') {
+                // MSP frame incoming — cancel any pending non-MSP request.
+                // Resetting only on '$' (not every byte) allows '#\r' sequences to set
+                // MSP_PENDING_CLI without the trailing '\r' wiping it.
+                mspPort->pendingRequest = MSP_PENDING_NONE;
                 mspPort->portState = PORT_MSP_PACKET;
                 mspPort->packetState = MSP_HEADER_START;
             } else if ((evaluateNonMspData == MSP_EVALUATE_NON_MSP_DATA)
-#ifdef USE_MSP_DISPLAYPORT
-                       // Don't evaluate non-MSP commands on VTX MSP port
-                       && (mspPort->port->identifier != displayPortMspGetSerial())
-#endif
-                       ) {
+                       && !mspPortIsPeripheral(mspPort->port->identifier)) {
                 // evaluate the non-MSP data
-                if (c == serialConfig()->reboot_character) {
+                if (PLATFORM_SUPPORTS_SOFTWARE_BOOTLOADER && c == serialConfig()->reboot_character) {
                     mspPort->pendingRequest = MSP_PENDING_BOOTLOADER_ROM;
 #ifdef USE_CLI
                 } else if (c == '#') {
@@ -555,6 +637,9 @@ void mspSerialProcess(mspEvaluateNonMspData_e evaluateNonMspData, mspProcessComm
                     mspPort->portState = PORT_CLI_CMD;
                     cliEnter(mspPort->port, false);
 #endif
+                } else if (mspPort->pendingRequest == MSP_PENDING_BOOTLOADER_ROM) {
+                    // unrecognized byte cancels bootloader-ROM pending; CLI pending is preserved
+                    mspPort->pendingRequest = MSP_PENDING_NONE;
                 }
             }
         }
@@ -592,6 +677,35 @@ bool mspSerialWaiting(void)
             return true;
         }
     }
+    return false;
+}
+
+/*
+ * Returns true when a configurator-class MSP port has seen inbound
+ * activity in the last MSP_ACTIVITY_DEFAULT_TIMEOUT_MS (5 s).
+ *
+ * Only pure FUNCTION_MSP ports count.  Ports that also carry
+ * FUNCTION_VTX_MSP (HD VTX / DisplayPort) are excluded so that
+ * peripheral traffic does not accidentally muzzle the beeper.
+ */
+bool mspSerialIsConfiguratorActive(void)
+{
+    const timeMs_t now = millis();
+
+    for (const mspPort_t *mspPort = mspPorts; mspPort < ARRAYEND(mspPorts); mspPort++) {
+        if (!mspPort->port || mspPort->lastActivityMs == 0) {
+            continue;
+        }
+
+        if (mspPortIsPeripheral(mspPort->port->identifier)) {
+            continue;
+        }
+
+        if (cmp32(now, mspPort->lastActivityMs) < (int32_t)MSP_ACTIVITY_DEFAULT_TIMEOUT_MS) {
+            return true;
+        }
+    }
+
     return false;
 }
 

@@ -41,7 +41,67 @@
 
 */
 
+/*
+  ENABLE_ vs USE_ Feature Flags
+
+  Betaflight is transitioning from USE_ to ENABLE_ for feature flags to provide more flexible
+  build-time configuration. The key difference is:
+
+  - USE_X_FEATURE: Uses #ifdef checks (defined/not defined only)
+  - ENABLE_X_FEATURE: Uses #if checks with a numeric value (0 or 1)
+
+  The primary advantage of ENABLE_ is that features can be explicitly disabled from the command
+  line by passing ENABLE_X_FEATURE=0, unlike USE_ flags which can only be enabled or left undefined.
+  This allows for more granular control during builds without modifying source files.
+
+  This is especially beneficial for CI builds and custom user builds where certain features may need
+  to be turned off without editing code. It also assists in debugging and testing by allowing features
+  to be toggled on/off easily.
+
+  For backward compatibility, USE_ flags will continue to be supported in the file (common_post.h)
+  only. When a USE_X_FEATURE is defined, it will automatically set ENABLE_X_FEATURE=1. Source code
+  should transition to using #if ENABLE_X_FEATURE guards instead of #ifdef USE_X_FEATURE.
+
+  The migration from USE_ to ENABLE_ will happen by attrition - as features are touched, they
+  should be converted to use ENABLE_ flags. There is no rush to convert all existing code.
+*/
+
+/*
+  Feature coverage of generic (CI) builds
+
+  Generic builds (no CLOUD_BUILD, no USE_CONFIG) exist to prove that code compiles, not to
+  ship every feature on every MCU. Flash is limited, so coverage is split by flash size:
+
+  - Targets with 1M+ flash (e.g. STM32F405, STM32H743) are the feature-coverage builds.
+    Portable feature code is compiled and tested there.
+  - Targets with 512K or less flash are platform-coverage builds. They only need the platform
+    drivers, plus the features that real boards on that MCU use. The TARGET_FLASH_SIZE > 512
+    and >= 1024 blocks below keep larger features out of them.
+
+  When adding a feature or driver to the generic set:
+
+  - Drivers go in the !defined(USE_CONFIG) section, so board configs keep choosing their own
+    hardware. Use its TARGET_FLASH_SIZE >= 1024 block unless boards with 512K MCUs need it.
+  - Features go in the TARGET_FLASH_SIZE >= 1024 block after that section unless boards with
+    512K MCUs need them. That block also applies to non-cloud board-config builds
+    (make CONFIG=...), so it grows them too.
+  - If only some MCU families need it (e.g. on-board receivers or other hardware that new boards
+    no longer use), do not test MCU or platform defines here. Have the target.h of those MCUs
+    set an ENABLE_ flag, and act on it in common_post.h, because target.h is included after
+    this file. target.h and common_post.h are also used by cloud and board-config builds, so
+    guard that common_post.h block with !defined(CLOUD_BUILD) && !defined(USE_CONFIG).
+  - Cloud builds (CLOUD_BUILD) select their own drivers and features. The generic-build blocks
+    in this file and those guarded as above do not apply to them.
+*/
+
 #define USE_PARAMETER_GROUPS
+
+// SPA06-003 shares the SPL07-003 register map; the DPS310 driver handles both.
+// Placed before the CLOUD_BUILD / USE_CONFIG gates so per-board configs that
+// opt in via USE_BARO_SPA06_003 alone still pull the DPS310 driver in.
+#if defined(USE_BARO_SPA06_003) && !defined(USE_BARO_DPS310)
+#define USE_BARO_DPS310
+#endif
 // type conversion warnings.
 // -Wconversion can be turned on to enable the process of eliminating these warnings
 //#pragma GCC diagnostic warning "-Wconversion"
@@ -84,18 +144,12 @@
 #define USE_BARO_BMP280
 #define USE_BARO_SPI_BMP280
 #define USE_BARO_BMP388
-#define USE_BARO_SPI_BMP388
-#define USE_BARO_LPS
 #define USE_BARO_SPI_LPS
 #define USE_BARO_QMP6988
-#define USE_BARO_SPI_QMP6988
 #define USE_BARO_DPS310
 #define USE_BARO_SPI_DPS310
-#define USE_BARO_BMP085
 #define USE_BARO_2SMBP_02B
-#define USE_BARO_SPI_2SMBP_02B
 #define USE_BARO_LPS22DF
-#define USE_BARO_SPI_LPS22DF
 #endif
 
 #if !defined(USE_GYRO) && !defined(USE_ACC)
@@ -111,22 +165,35 @@
 #define USE_ACC_SPI_ICM20689
 #define USE_GYRO_SPI_ICM20689
 #define USE_ACCGYRO_LSM6DSO
+#define USE_ACCGYRO_LSM6DSV16X
+#define USE_ACCGYRO_LSM6DSK320X
 #define USE_ACCGYRO_BMI270
 #define USE_GYRO_SPI_ICM42605
+#define USE_ACCGYRO_ICM42622P
+#define USE_ACCGYRO_ICM42686P
 #define USE_GYRO_SPI_ICM42688P
 #define USE_ACCGYRO_ICM45686
 #define USE_ACCGYRO_ICM45605
+#define USE_ACCGYRO_ICM56686
 #define USE_ACCGYRO_IIM42652
 #define USE_ACCGYRO_IIM42653
 #define USE_ACC_SPI_ICM42605
 #define USE_ACC_SPI_ICM42688P
-#define USE_ACCGYRO_LSM6DSV16X
 #define USE_ACCGYRO_ICM40609D
 
 #if TARGET_FLASH_SIZE > 512
 #define USE_ACC_MPU6050
 #define USE_GYRO_MPU6050
 #define USE_ACCGYRO_BMI160
+#define USE_ACCGYRO_BMI423
+#define USE_ACCGYRO_LSM6DSV32X
+#define USE_BARO_BMP085
+#define USE_BARO_SPI_BMP388
+#define USE_BARO_SPI_BMP580
+#define USE_BARO_SPI_BMP581
+#define USE_BARO_SPI_QMP6988
+#define USE_BARO_SPI_2SMBP_02B
+#define USE_BARO_SPI_LPS22DF
 #endif
 #endif // ACC GYRO inclusion
 
@@ -142,6 +209,7 @@
 #define USE_FLASHFS
 #define USE_FLASH_TOOLS
 #define USE_FLASH_M25P16
+#define USE_FLASH_FM25V02A  // 256-Kbit Cypress/Infineon SPI F-RAM
 #define USE_FLASH_W25N01G    // 1Gb NAND flash support
 #define USE_FLASH_W25N02K    // 2Gb NAND flash support
 #define USE_FLASH_W25M       // Stacked die support
@@ -158,18 +226,11 @@
 #define USE_MAX7456
 #endif
 
-#if !defined(USE_RX_SPI)
-#define USE_RX_SPI
-
-#define USE_RX_CC2500
-#define USE_RX_EXPRESSLRS
-#define USE_RX_SX1280
-#define USE_RX_SX127X
-#endif // !USE_RX_SPI
-
+#if TARGET_FLASH_SIZE >= 1024
 #if !defined(USE_EXST) && !defined(USE_SDCARD)
 #define USE_SDCARD
 #endif
+#endif // TARGET_FLASH_SIZE >= 1024
 
 #endif // !defined(USE_CONFIG)
 
@@ -178,7 +239,7 @@
 
 #define USE_PINIO
 
-#if !defined(USE_SERIAL_RX)
+#if !defined(USE_SERIALRX)
 
 #define USE_SERIALRX
 #define USE_SERIALRX_CRSF       // Team Black Sheep Crossfire protocol
@@ -190,7 +251,7 @@
 #define USE_SERIALRX_XBUS       // JR
 #define USE_SERIALRX_SRXL2      // Spektrum SRXL2 protocol
 
-#endif // !defined(USE_SERIAL_RX)
+#endif // !defined(USE_SERIALRX)
 
 #if !defined(USE_TELEMETRY)
 #define USE_TELEMETRY
@@ -275,11 +336,20 @@
 #define USE_RANGEFINDER
 #define USE_RANGEFINDER_HCSR04
 #define USE_RANGEFINDER_TF
+#define USE_RANGEFINDER_NOOPLOOP
+#define USE_RANGEFINDER_UPT1
+#define USE_RANGEFINDER_PB04
 #define USE_OPTICALFLOW_MT
+#define USE_OPTICALFLOW_UPT1
+#define USE_OPTICALFLOW_PB04
 
 #endif // TARGET_FLASH_SIZE >= 1024
 
 #endif // !defined(CLOUD_BUILD)
+
+#if defined(USE_LED_STRIP_64) && !defined(USE_LED_STRIP)
+#define USE_LED_STRIP
+#endif
 
 #if !defined(LED_STRIP_MAX_LENGTH)
 #ifdef USE_LED_STRIP_64
@@ -308,6 +378,7 @@
 #ifndef CONTROL_RATE_PROFILE_COUNT
 #define CONTROL_RATE_PROFILE_COUNT 4 // or maybe 6
 #endif
+#define BATTERY_PROFILE_COUNT 3
 
 #define USE_CLI_BATCH
 #define USE_RESOURCE_MGMT
@@ -324,7 +395,13 @@
 #define USE_MSP_OVER_TELEMETRY
 
 #define USE_VIRTUAL_CURRENT_METER
+
+// DSHOT builds include ESC sensor support by default. Targets with another
+// telemetry transport may enable USE_ESC_SENSOR explicitly in target.h.
+#ifdef USE_DSHOT
 #define USE_ESC_SENSOR
+#endif
+
 #define USE_SERIAL_4WAY_BLHELI_BOOTLOADER
 #define USE_RCDEVICE
 
@@ -333,7 +410,6 @@
 #define USE_D_MAX
 
 #define USE_THROTTLE_BOOST
-#define USE_INTEGRATED_YAW_CONTROL
 
 #define USE_ITERM_RELAX
 #define USE_RC_SMOOTHING_FILTER
@@ -370,12 +446,10 @@
 #define USE_RX_MSP_OVERRIDE
 #define USE_RX_LINK_UPLINK_POWER
 
-#define USE_AIRMODE_LPF
 #define USE_GYRO_DLPF_EXPERIMENTAL
 #define USE_SENSOR_NAMES
 #define USE_UNCOMMON_MIXERS
 #define USE_SIGNATURE
-#define USE_ABSOLUTE_CONTROL
 #define USE_HOTT_TEXTMODE
 #define USE_ESC_SENSOR_TELEMETRY
 #define USE_TELEMETRY_SENSORS_DISABLED_DETAILS
@@ -398,11 +472,8 @@
 
 #endif // !defined(CORE_BUILD)
 
-#ifdef USE_GPS
-#define USE_GPS_NMEA
-#define USE_GPS_UBLOX
-#define USE_GPS_RESCUE
-#endif // USE_GPS
+// Note: USE_GPS secondary defines (USE_GPS_NMEA, USE_GPS_UBLOX, USE_GPS_RESCUE)
+// are in common_post.h because SITL defines USE_GPS in target.h (after common_pre.h).
 
 #if (defined(USE_OSD_HD) || defined(USE_OSD_SD) || defined(USE_FRSKYOSD)) && !defined(USE_OSD)
 // If either USE_OSD_SD for USE_OSD_HD are defined, ensure that USE_OSD is also defined
@@ -431,6 +502,7 @@
 #define USE_OSD_ADJUSTMENTS
 #define USE_OSD_PROFILES
 #define USE_OSD_STICK_OVERLAY
+#define USE_OSD_CUSTOM_TEXT
 
 #if defined(USE_GPS)
 #define USE_CMS_GPS_RESCUE_MENU
@@ -441,6 +513,9 @@
 #if defined(USE_SERIALRX_CRSF)
 
 #define USE_CRSF_V3
+#if defined(USE_TELEMETRY_CRSF)
+#define USE_CRSF_ACCGYRO_TELEMETRY
+#endif
 
 #if defined(USE_TELEMETRY_CRSF) && defined(USE_CMS)
 #define USE_CRSF_CMS_TELEMETRY
@@ -489,15 +564,15 @@
 
 #undef USE_YAW_SPIN_RECOVERY
 #undef USE_LAUNCH_CONTROL
-#undef USE_ABSOLUTE_CONTROL
-#undef USE_INTEGRATED_YAW_CONTROL
 #undef USE_RUNAWAY_TAKEOFF
 
-#endif // USE_WING
-
-#if defined(USE_POSITION_HOLD) && !defined(USE_GPS)
-#error "USE_POSITION_HOLD requires USE_GPS to be defined"
+// Distinct from the multirotor race-start USE_LAUNCH_CONTROL undef'd just
+// above: this is the hand/bungee launch assist for fixed wings.
+#ifndef USE_LAUNCH_WING
+#define USE_LAUNCH_WING
 #endif
+
+#endif // USE_WING
 
 // backwards compatibility for older config.h targets
 #ifndef GYRO_CONFIG_USE_GYRO_1
@@ -560,4 +635,10 @@
   #else
     #define GYRO_COUNT 1
   #endif
+#endif
+
+/* ENABLE CATCH ALLS HERE */
+
+#if defined(USE_OSD_CUSTOM_TEXT) && !defined(ENABLE_OSD_CUSTOM_TEXT)
+#define ENABLE_OSD_CUSTOM_TEXT 1
 #endif

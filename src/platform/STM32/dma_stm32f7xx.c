@@ -24,10 +24,13 @@
 
 #include "platform.h"
 
+#include "common/printf.h"
+
 #ifdef USE_DMA
 
 #include "drivers/nvic.h"
-#include "drivers/dma.h"
+#include "drivers/dma_impl.h"
+#include "platform/dma.h"
 #include "platform/rcc.h"
 #include "drivers/resource.h"
 
@@ -98,4 +101,20 @@ void dmaSetHandler(dmaIdentifier_e identifier, dmaCallbackHandlerFuncPtr callbac
     HAL_NVIC_SetPriority(dmaDescriptors[index].irqN, NVIC_PRIORITY_BASE(priority), NVIC_PRIORITY_SUB(priority));
     HAL_NVIC_EnableIRQ(dmaDescriptors[index].irqN);
 }
+
+int dmaGetHandlerCount(void)
+{
+    return DMA_LAST_HANDLER;
+}
+
+void dmaGetDisplayName(dmaIdentifier_e identifier, char *name)
+{
+    tfp_sprintf(name, DMA_OUTPUT_STRING, DMA_DEVICE_NO(identifier), DMA_DEVICE_INDEX(identifier));
+}
+
+uint32_t dmaGetDataLength(dmaResource_t *ref)
+{
+    return LL_EX_DMA_GetDataLength((DMA_ARCH_TYPE *)ref);
+}
+
 #endif

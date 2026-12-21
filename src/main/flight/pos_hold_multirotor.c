@@ -33,18 +33,25 @@
 #include "flight/failsafe.h"
 #include "flight/imu.h"
 #include "flight/position.h"
+#include "flight/position_estimator.h"
 #include "rx/rx.h"
-#include "sensors/compass.h"
+#include "scheduler/scheduler.h"
 
 #include "pg/pos_hold.h"
 #include "pos_hold.h"
+
+// TASK_POSHOLD is event driven off positionEstimatorUpdate(), so the control law
+// sees each new position estimate immediately rather than up to a task period
+// later. If the estimator is not running at all (TASK_POSITION disabled) this is
+// the interval after which the task falls back to periodic scheduling, so that
+// mode entry and exit are still serviced.
+#define POSHOLD_FALLBACK_PERIOD_US (2 * TASK_PERIOD_HZ(POSHOLD_TASK_RATE_HZ))
 
 typedef struct posHoldState_s {
     bool isEnabled;
     bool isControlOk;
     bool areSensorsOk;
     float deadband;
-    bool useStickAdjustment;
 } posHoldState_t;
 
 static posHoldState_t posHold;
@@ -52,57 +59,119 @@ static posHoldState_t posHold;
 void posHoldInit(void)
 {
     posHold.deadband = posHoldConfig()->deadband * 0.01f;
-    posHold.useStickAdjustment = posHoldConfig()->deadband;
 }
 
 static void posHoldCheckSticks(void)
 {
-    // if failsafe is active, eg landing mode, don't update the original start point
-    if (!failsafeIsActive() && posHold.useStickAdjustment) {
-        const bool sticksDeflected = (getRcDeflectionAbs(FD_ROLL) > posHold.deadband) || (getRcDeflectionAbs(FD_PITCH) > posHold.deadband);
-        setSticksActiveStatus(sticksDeflected);
+    if (failsafeIsActive() || FLIGHT_MODE(GPS_RESCUE_MODE)) {
+        setSticksActiveStatus(false);
+        return;
     }
+    const bool sticksDeflected = (getRcDeflectionAbs(FD_ROLL) > posHold.deadband) || (getRcDeflectionAbs(FD_PITCH) > posHold.deadband);
+    setSticksActiveStatus(sticksDeflected);
 }
 
-static bool sensorsOk(void)
+static bool sensorsOk(bool allowHeadingRecovery)
 {
-    if (!STATE(GPS_FIX)) {
+    if (!positionEstimatorIsValidXY()) {
+        DEBUG_SET(DEBUG_AUTOPILOT_HEADING, 6, 1);  //!< Position Hold Sensor Status
         return false;
     }
-    if (
-#ifdef USE_MAG
-        !compassIsHealthy() &&
-#endif
-        (!posHoldConfig()->posHoldWithoutMag || !canUseGPSHeading)) {
-        return false;
+
+    if (positionEstimatorIsHeadingRequired()) {
+        if (!imuIsHeadingValid() && !allowHeadingRecovery) {
+            DEBUG_SET(DEBUG_AUTOPILOT_HEADING, 6, 2);  //!< Position Hold Sensor Status
+            return false;
+        }
     }
+
+    DEBUG_SET(DEBUG_AUTOPILOT_HEADING, 6, 0);  //!< Position Hold Sensor Status
     return true;
 }
-
-void updatePosHold(timeUs_t currentTimeUs) {
+bool posHoldUpdateCheck(timeUs_t currentTimeUs, timeDelta_t currentDeltaTimeUs)
+{
     UNUSED(currentTimeUs);
-    if (FLIGHT_MODE(POS_HOLD_MODE)) {
+
+    if (positionEstimatorTakeUpdate(POS_EST_CONSUMER_POSHOLD)) {
+        return true;
+    }
+
+    // No estimator running, so fall back to periodic scheduling
+    return currentDeltaTimeUs >= POSHOLD_FALLBACK_PERIOD_US;
+}
+
+void updatePosHold(timeUs_t currentTimeUs)
+{
+    UNUSED(currentTimeUs);
+
+    static bool gpsRescueWasActive = false;
+
+    const bool gpsRescueActive = FLIGHT_MODE(GPS_RESCUE_MODE);
+    const bool gpsRescueStarting = gpsRescueActive && !gpsRescueWasActive;
+
+    if (gpsRescueStarting && posHold.isEnabled) {
+        initPositionHold();
+    }
+
+    if (FLIGHT_MODE(POS_HOLD_MODE) || gpsRescueActive) {
         if (!posHold.isEnabled) {
-            resetPositionControl(&gpsSol.llh, POSHOLD_TASK_RATE_HZ); // sets target location to current location
+            resetPositionControl(POSHOLD_TASK_RATE_HZ);
             posHold.isControlOk = true;
             posHold.isEnabled = true;
         }
     } else {
+        if (posHold.isEnabled) {
+            setSticksActiveStatus(false);
+            // positionControl() stops being called from here, so the yaw controller
+            // can no longer stand itself down; do it for it.
+            autopilotDisableYawControl();
+        }
         posHold.isEnabled = false;
     }
+    gpsRescueWasActive = gpsRescueActive;
 
-    if (posHold.isEnabled && posHold.isControlOk) {
-        posHold.areSensorsOk = sensorsOk();
+    if (posHold.isEnabled) {
+        posHoldCheckSticks();
+        const bool sensorsWereOk = posHold.areSensorsOk;
+        posHold.areSensorsOk = sensorsOk(isHeadingRecoveryActive());
         if (posHold.areSensorsOk) {
-            posHoldCheckSticks();
-            posHold.isControlOk = positionControl(); // false only on sanity check failure
+            if (!sensorsWereOk) {
+                // Sensors came back after a dropout: the craft drifted while
+                // blind, so resuming against the pre-dropout target would
+                // lurch toward it — or trip the sanity fence on the spot.
+                // Re-anchor the hold at the current position instead.
+                autopilotSetSensorsOkStatus(true); // clear the latched SensorsNotOk bit
+                positionControlReanchor();
+            }
+            posHold.isControlOk = positionControl();
+        } else {
+            // Latch the SensorsNotOk failure bit; positionControl() is skipped while
+            // sensors are out, so the AUTOPILOT_PID / AUTOPILOT_STOP slots are
+            // written here to keep the log honest.
+            autopilotSetSensorsOkStatus(false);
+            for (unsigned i = 0; i < RP_AXIS_COUNT; i++) {
+                autopilotAngle[i] = 0.0f;
+            }
+            // positionControl() is skipped, so the yaw controller cannot stand itself
+            // down; leaving it active would keep injecting the last rate.
+            autopilotDisableYawControl();
         }
     }
 }
 
+bool isAutopilotInControl(void)
+{
+    return posHold.isEnabled && posHold.isControlOk && posHold.areSensorsOk;
+}
+
 bool posHoldFailure(void) {
-    // used only to display warning in OSD if requested but failing
     return FLIGHT_MODE(POS_HOLD_MODE) && (!posHold.isControlOk || !posHold.areSensorsOk);
+}
+
+// Pre-engagement readiness: the entry conditions alone, without the
+// control-failure checks in posHoldFailure() that only apply once engaged.
+bool posHoldReady(void) {
+    return sensorsOk(false);
 }
 
 #endif // USE_POSITION_HOLD

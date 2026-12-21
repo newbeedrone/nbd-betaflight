@@ -51,6 +51,8 @@
 
 #include "platform.h"
 
+#ifdef USE_VCP
+
 #include "build/atomic.h"
 
 #include "usbd_conf.h"
@@ -69,6 +71,8 @@
 #define APP_TX_DATA_SIZE  2048
 
 #define APP_TX_BLOCK_SIZE 512
+
+#define CDC_SEND_TIMEOUT_MS 2
 
 /* Private macro -------------------------------------------------------------*/
 /* Private variables ---------------------------------------------------------*/
@@ -108,7 +112,7 @@ static int8_t CDC_Itf_Receive(uint8_t* pbuf, uint32_t *Len);
 // The CDC_Itf_TransmitCplt field was introduced in MiddleWare that comes with
 // H7 V1.8.0.
 // Other MCU can be add here as the MiddleWare version advances.
-#ifdef STM32H7
+#if defined(STM32H5) || defined(STM32H7) || defined(STM32C5) || defined(STM32N6)
 static int8_t CDC_Itf_TransmitCplt(uint8_t *Buf, uint32_t *Len, uint8_t epnum);
 #endif
 
@@ -121,15 +125,27 @@ USBD_CDC_ItfTypeDef USBD_CDC_fops =
   CDC_Itf_DeInit,
   CDC_Itf_Control,
   CDC_Itf_Receive,
-#ifdef STM32H7
+#if defined(STM32H5) || defined(STM32H7) || defined(STM32C5) || defined(STM32N6)
   CDC_Itf_TransmitCplt
 #endif
 };
 
+#if defined(STM32C5)
+static void CDC_TIM_PeriodElapsedHandler(void);
+
+void TIMx_IRQHandler(void)
+{
+    if (LL_TIM_IsActiveFlag_UPDATE(TIMusb)) {
+        LL_TIM_ClearFlag_UPDATE(TIMusb);
+        CDC_TIM_PeriodElapsedHandler();
+    }
+}
+#else
 void TIMx_IRQHandler(void)
 {
     HAL_TIM_IRQHandler(&TimHandle);
 }
+#endif
 
 /* Private functions ---------------------------------------------------------*/
 
@@ -145,12 +161,18 @@ static int8_t CDC_Itf_Init(void)
   TIM_Config();
 
   /*##-4- Start the TIM Base generation in interrupt mode ####################*/
+#if defined(STM32C5)
+  LL_TIM_ClearFlag_UPDATE(TIMusb);
+  LL_TIM_EnableIT_UPDATE(TIMusb);
+  LL_TIM_EnableCounter(TIMusb);
+#else
   /* Start Channel1 */
   if (HAL_TIM_Base_Start_IT(&TimHandle) != HAL_OK)
   {
     /* Starting Error */
     Error_Handler();
   }
+#endif
 
   /*##-5- Set Application Buffers ############################################*/
   USBD_CDC_SetTxBuffer(&USBD_Device, (uint8_t *)UserTxBuffer, 0);
@@ -257,6 +279,11 @@ static int8_t CDC_Itf_Control (uint8_t cmd, uint8_t* pbuf, uint16_t length)
   * @param  htim: TIM handle
   * @retval None
   */
+#if defined(STM32C5)
+static void CDC_TIM_PeriodElapsedHandler(void)
+{
+    uint32_t buffsize;
+#else
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance != TIMusb) {
@@ -264,6 +291,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     }
 
     uint32_t buffsize;
+#endif
     static uint32_t lastBuffsize = 0;
 
     USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)USBD_Device.pCDC_ClassData;
@@ -271,19 +299,13 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     if (hcdc->TxState == 0) {
         // endpoint has finished transmitting previous block
         if (lastBuffsize) {
-            bool needZeroLengthPacket = lastBuffsize % 64 == 0;
-
             // move the ring buffer tail based on the previous succesful transmission
+            // (any required ZLP has already been sent by the CDC class DataIn handler)
             UserTxBufPtrOut += lastBuffsize;
             if (UserTxBufPtrOut == APP_TX_DATA_SIZE) {
                 UserTxBufPtrOut = 0;
             }
             lastBuffsize = 0;
-
-            if (needZeroLengthPacket) {
-                USBD_CDC_SetTxBuffer(&USBD_Device, (uint8_t*)&UserTxBuffer[UserTxBufPtrOut], 0);
-                return;
-            }
         }
         if (UserTxBufPtrOut != UserTxBufPtrIn) {
             if (UserTxBufPtrOut > UserTxBufPtrIn) { /* Roll-back */
@@ -325,12 +347,21 @@ static int8_t CDC_Itf_Receive(uint8_t* Buf, uint32_t *Len)
     return (USBD_OK);
 }
 
-#ifdef STM32H7
+#if defined(STM32H5) || defined(STM32H7) || defined(STM32C5) || defined(STM32N6)
 static int8_t CDC_Itf_TransmitCplt(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 {
     UNUSED(Buf);
     UNUSED(Len);
     UNUSED(epnum);
+
+    // Re-pump the TX ring now rather than waiting for the next polling tick.
+    // Generating an update event pends the TIMusb interrupt, so the ring is
+    // still only ever serviced from that one interrupt context.
+#if defined(STM32C5)
+    LL_TIM_GenerateEvent_UPDATE(TIMusb);
+#else
+    TIMusb->EGR = TIM_EGR_UG;
+#endif
 
     return (USBD_OK);
 }
@@ -343,6 +374,20 @@ static int8_t CDC_Itf_TransmitCplt(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
   */
 static void TIM_Config(void)
 {
+#if defined(STM32C5)
+  /* Enable TIM peripheral clock first (HAL2 uses function-style RCC API) */
+  TIMx_CLK_ENABLE();
+
+  /* Configure TIM7 via LL: simple periodic interrupt for CDC TX polling */
+  TimHandle.Instance = TIMusb;
+  LL_TIM_SetPrescaler(TIMusb, (SystemCoreClock / 2 / 1000000) - 1);
+  LL_TIM_SetAutoReload(TIMusb, (CDC_POLLING_INTERVAL * 1000) - 1);
+  LL_TIM_SetCounterMode(TIMusb, LL_TIM_COUNTERMODE_UP);
+  LL_TIM_GenerateEvent_UPDATE(TIMusb);
+
+  HAL_NVIC_SetPriority(TIMx_IRQn, 6, 0);
+  HAL_NVIC_EnableIRQ(TIMx_IRQn);
+#else
   /* Set TIMusb instance */
   TimHandle.Instance = TIMusb;
 
@@ -371,6 +416,7 @@ static void TIM_Config(void)
 
   /* Enable the TIMx global Interrupt */
   HAL_NVIC_EnableIRQ(TIMx_IRQn);
+#endif
 }
 
 /**
@@ -378,7 +424,7 @@ static void TIM_Config(void)
   * @param  None
   * @retval None
   */
-static void Error_Handler(void)
+static void __attribute__((unused)) Error_Handler(void)
 {
   /* Add your own code here */
 }
@@ -424,6 +470,11 @@ uint32_t CDC_Send_FreeBytes(void)
     return freeBytes;
 }
 
+uint32_t CDC_Send_BytesPending(void)
+{
+    return (APP_TX_DATA_SIZE - 1) - CDC_Send_FreeBytes();
+}
+
 /**
  * @brief  CDC_Send_DATA
  *         CDC received data to be send over USB IN endpoint are managed in
@@ -434,10 +485,15 @@ uint32_t CDC_Send_FreeBytes(void)
  */
 uint32_t CDC_Send_DATA(const uint8_t *ptrBuffer, uint32_t sendLength)
 {
-    for (uint32_t i = 0; i < sendLength; i++) {
+    uint32_t i;
+    for (i = 0; i < sendLength; i++) {
+        // Bounded to 2ms per byte; return partial count on timeout.
+        // Subtraction form avoids millis() wraparound false-triggering the deadline.
+        uint32_t start = millis();
         while (CDC_Send_FreeBytes() == 0) {
-            // block until there is free space in the ring buffer
-            delay(1);
+            if (millis() - start >= CDC_SEND_TIMEOUT_MS) {
+                return i;
+            }
         }
         ATOMIC_BLOCK(NVIC_BUILD_PRIORITY(6, 0)) { // Paranoia
             UserTxBuffer[UserTxBufPtrIn] = ptrBuffer[i];
@@ -508,5 +564,7 @@ void CDC_SetCtrlLineStateCb(void (*cb)(void *context, uint16_t ctrlLineState), v
     ctrlLineStateCbContext = context;
     ctrlLineStateCb = cb;
 }
+
+#endif // USE_VCP
 
 /************************ (C) COPYRIGHT STMicroelectronics *****END OF FILE****/

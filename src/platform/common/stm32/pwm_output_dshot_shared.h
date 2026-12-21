@@ -28,7 +28,7 @@ extern FAST_DATA_ZERO_INIT uint8_t dmaMotorTimerCount;
 extern FAST_DATA_ZERO_INIT motorDmaTimer_t dmaMotorTimers[MAX_DMA_TIMERS];
 extern FAST_DATA_ZERO_INIT motorDmaOutput_t dmaMotors[MAX_SUPPORTED_MOTORS];
 
-uint8_t getTimerIndex(TIM_TypeDef *timer);
+uint8_t getTimerIndex(void *timer);
 motorDmaOutput_t *getMotorDmaOutput(unsigned index);
 void dshotEnableChannels(unsigned motorCount);
 
@@ -36,7 +36,7 @@ void dshotEnableChannels(unsigned motorCount);
 void pwmDshotSetDirectionOutput(
     motorDmaOutput_t * const motor
 #ifndef USE_DSHOT_TELEMETRY
-#if defined(STM32F7) || defined(STM32H7)
+#if defined(STM32F7) || defined(STM32H7) || defined(UM324xF)
     , LL_TIM_OC_InitTypeDef* pOcInit, LL_DMA_InitTypeDef* pDmaInit
 #else
     , TIM_OCInitTypeDef *pOcInit, DMA_InitTypeDef* pDmaInit

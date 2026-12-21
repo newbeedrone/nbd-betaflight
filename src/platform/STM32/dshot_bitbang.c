@@ -26,13 +26,16 @@
 
 #ifdef USE_DSHOT_BITBANG
 
+#include "build/atomic.h"
 #include "build/debug.h"
 #include "build/debug_pin.h"
 
 #include "drivers/io.h"
 #include "drivers/io_impl.h"
+#include "platform/io_impl.h"
 #include "drivers/dma.h"
 #include "drivers/dma_reqmap.h"
+#include "platform/dma.h"
 #include "drivers/dshot.h"
 #include "drivers/dshot_bitbang.h"
 #include "dshot_bitbang_impl.h"
@@ -41,8 +44,10 @@
 #include "drivers/nvic.h"
 #include "pwm_output_dshot_shared.h"
 #include "drivers/dshot_bitbang_decode.h"
+#include "drivers/dshot_bitbang_frame.h"
 #include "drivers/time.h"
 #include "drivers/timer.h"
+#include "platform/timer.h"
 
 #include "pg/motor.h"
 #include "pg/pinio.h"
@@ -50,11 +55,9 @@
 // DEBUG_DSHOT_TELEMETRY_COUNTS
 // 0 - Count of telemetry packets read
 // 1 - Count of missing edge
-// 2 - Count of reception not complete in time
+// 2 - Count of failed frames, per port group: a telemetry capture that timed out,
+//     a DMA transfer error, or an output frame that never completed
 // 3 - Number of high bits before telemetry start
-
-// Maximum time to wait for telemetry reception to complete
-#define DSHOT_TELEMETRY_TIMEOUT 2000
 
 // For MCUs that use MPU to control DMA coherency, there might be a performance hit
 // on manipulating input buffer content especially if it is read multiple times,
@@ -76,6 +79,15 @@
 #elif defined(STM32G4)
 #define BB_OUTPUT_BUFFER_ATTRIBUTE FAST_DATA_ZERO_INIT
 #define BB_INPUT_BUFFER_ATTRIBUTE  FAST_DATA_ZERO_INIT
+#elif defined(STM32H5)
+#define BB_OUTPUT_BUFFER_ATTRIBUTE DMA_RAM
+#define BB_INPUT_BUFFER_ATTRIBUTE  DMA_RAM
+#elif defined(STM32C5)
+#define BB_OUTPUT_BUFFER_ATTRIBUTE
+#define BB_INPUT_BUFFER_ATTRIBUTE
+#elif defined(STM32N6)
+#define BB_OUTPUT_BUFFER_ATTRIBUTE DMA_RAM
+#define BB_INPUT_BUFFER_ATTRIBUTE  DMA_RAM
 #endif
 #endif // USE_DSHOT_CACHE_MGMT
 
@@ -99,8 +111,8 @@ const timerHardware_t bbTimerHardware[] = {
     DEF_TIM(TIM1,  CH3, NONE,   0, 1),
     DEF_TIM(TIM1,  CH4, NONE,   0, 0),
 
-#elif defined(STM32G4) || defined(STM32H7)
-    // XXX TODO: STM32G4 and STM32H7 can use any timer for pacing
+#elif defined(STM32G4) || defined(STM32H7) || defined(STM32H5) || defined(STM32C5) || defined(STM32N6)
+    // XXX TODO: STM32G4, STM32H7, and STM32N6 can use any timer for pacing
 
     // DMA request numbers are duplicated for TIM1 and TIM8:
     //   - Any pacer can serve a GPIO port.
@@ -192,7 +204,7 @@ static void bbOutputDataClear(uint32_t *buffer)
 
 // bbPacer management
 
-static bbPacer_t *bbFindMotorPacer(TIM_TypeDef *tim)
+static bbPacer_t *bbFindMotorPacer(timerResource_t *tim)
 {
     for (int i = 0; i < MAX_MOTOR_PACERS; i++) {
 
@@ -252,7 +264,7 @@ const timerHardware_t *dshotBitbangTimerGetAllocatedByNumberAndChannel(int8_t ti
 {
     for (int index = 0; index < usedMotorPorts; index++) {
         const timerHardware_t *bitbangTimer = bbPorts[index].timhw;
-        if (bitbangTimer && timerGetTIMNumber(bitbangTimer->tim) == timerNumber && bitbangTimer->channel == timerChannel && bbPorts[index].resourceOwner.owner) {
+        if (bitbangTimer && timerGetTIMNumber(bitbangTimer) == timerNumber && bitbangTimer->channel == timerChannel && bbPorts[index].resourceOwner.owner) {
             return bitbangTimer;
         }
     }
@@ -296,6 +308,7 @@ static void bbSetupDma(bbPort_t *bbPort)
     bbPacer_t *bbPacer = bbFindMotorPacer(bbPort->timhw->tim);
     bbPacer->dmaSources |= bbPort->dmaSource;
 
+    bbPort->dmaDescriptor = dmaGetDescriptorByIdentifier(dmaIdentifier);
     dmaSetHandler(dmaIdentifier, bbDMAIrqHandler, NVIC_BUILD_PRIORITY(2, 1), (uint32_t)bbPort);
 
     bbDMA_ITConfig(bbPort);
@@ -303,6 +316,10 @@ static void bbSetupDma(bbPort_t *bbPort)
 
 FAST_IRQ_HANDLER void bbDMAIrqHandler(dmaChannelDescriptor_t *descriptor)
 {
+    if (!bbDMAEventPending(descriptor)) {
+        return;
+    }
+
     dbgPinHi(0);
 
     bbPort_t *bbPort = (bbPort_t *)descriptor->userParam;
@@ -311,11 +328,10 @@ FAST_IRQ_HANDLER void bbDMAIrqHandler(dmaChannelDescriptor_t *descriptor)
 
     bbTIM_DMACmd(bbPort->timhw->tim, bbPort->dmaSource, DISABLE);
 
-    if (DMA_GET_FLAG_STATUS(descriptor, DMA_IT_TEIF)) {
-        while (1) {};
+    if (bbDMAServiceFlags(bbPort, descriptor)) {
+        dbgPinLo(0);
+        return;
     }
-
-    DMA_CLEAR_FLAG(descriptor, DMA_IT_TCIF);
 
 #ifdef USE_DSHOT_TELEMETRY
     if (useDshotTelemetry) {
@@ -327,6 +343,14 @@ FAST_IRQ_HANDLER void bbDMAIrqHandler(dmaChannelDescriptor_t *descriptor)
             // Disable DMA as telemetry reception is complete
             bbDMA_Cmd(bbPort, DISABLE);
         } else {
+            if (!bbPort->outputPending) {
+                // Raised by bbUpdateComplete() stopping a stalled frame: nothing
+                // went out, so there is no reply to capture.
+                dbgPinLo(0);
+                return;
+            }
+            bbPort->outputPending = false;
+
 #ifdef DEBUG_COUNT_INTERRUPT
             bbPort->outputIrq++;
 #endif
@@ -351,7 +375,7 @@ static void bbFindPacerTimer(void)
     for (int bbPortIndex = 0; bbPortIndex < MAX_SUPPORTED_MOTOR_PORTS; bbPortIndex++) {
         for (unsigned timerIndex = 0; timerIndex < ARRAYLEN(bbTimerHardware); timerIndex++) {
             const timerHardware_t *timer = &bbTimerHardware[timerIndex];
-            int timNumber = timerGetTIMNumber(timer->tim);
+            int timNumber = timerGetTIMNumber(timer);
             if ((motorConfig()->dev.useDshotBitbangedTimer == DSHOT_BITBANGED_TIMER_TIM1 && timNumber != 1)
                 || (motorConfig()->dev.useDshotBitbangedTimer == DSHOT_BITBANGED_TIMER_TIM8 && timNumber != 8)) {
                 continue;
@@ -368,7 +392,7 @@ static void bbFindPacerTimer(void)
 
             for (int index = 0; index < bbPortIndex; index++) {
                 const timerHardware_t* t = bbPorts[index].timhw;
-                if (timerGetTIMNumber(t->tim) == timNumber && timer->channel == t->channel) {
+                if (timerGetTIMNumber(t) == timNumber && timer->channel == t->channel) {
                     timerConflict = true;
                     break;
                 }
@@ -395,9 +419,12 @@ static void bbFindPacerTimer(void)
     }
 }
 
+static timeDelta_t bbTelemetryTimeoutUs;
+static timeDelta_t bbOutputTimeoutUs;
+
 static void bbTimebaseSetup(bbPort_t *bbPort, motorProtocolTypes_e dshotProtocolType)
 {
-    uint32_t timerclock = timerClock(bbPort->timhw->tim);
+    uint32_t timerclock = timerClock(bbPort->timhw);
 
     uint32_t outputFreq = getDshotBaseFrequency(dshotProtocolType);
     dshotFrameUs = 1000000 * 17 * 3 / outputFreq;
@@ -406,6 +433,13 @@ static void bbTimebaseSetup(bbPort_t *bbPort, motorProtocolTypes_e dshotProtocol
     // XXX Explain this formula
     uint32_t inputFreq = outputFreq * 5 * 2 * DSHOT_BITBANG_TELEMETRY_OVER_SAMPLE / 24;
     bbPort->inputARR = timerclock / inputFreq - 1;
+
+    // Backstop for bbTelemetryWait(): capture window plus 25% margin.
+    // DShot600: ~62 us -> ~78 us, DShot300: ~124 us -> ~155 us.
+    // Called per port group, so the last group wins; harmless only because all
+    // groups share one protocol. Make this and dshotFrameUs per port if that ends.
+    bbTelemetryTimeoutUs = (timeDelta_t)(DSHOT_BB_PORT_IP_BUF_LENGTH * 1000000 / inputFreq) * 5 / 4;
+    bbOutputTimeoutUs = bbOutputFrameTimeoutUs(MOTOR_DSHOT_BUF_LENGTH, outputFreq);
 }
 
 //
@@ -487,7 +521,7 @@ static bool bbMotorConfig(IO_t io, uint8_t motorIndex, motorProtocolTypes_e pwmP
         bbOutputDataInit(bbPort->portOutputBuffer, (1 << pinIndex), DSHOT_BITBANG_NONINVERTED);
     }
 
-    bbSwitchToOutput(bbPort);
+    (void)bbSwitchToOutput(bbPort);
 
     bbMotors[motorIndex].configured = true;
 
@@ -496,7 +530,14 @@ static bool bbMotorConfig(IO_t io, uint8_t motorIndex, motorProtocolTypes_e pwmP
 
 static bool bbTelemetryWait(void)
 {
-    // Wait for telemetry reception to complete
+    // The capture must not be cut short: the window is only a few microseconds
+    // longer than the ESC reply (~62 us against ~58 us at DShot600), so aborting
+    // it leaves bbSwitchToOutput() driving the line push-pull against a still
+    // transmitting ESC. That contention couples into the 3.3 V rail and has been
+    // seen to corrupt I2C barometers on AIO boards (#15533).
+    //
+    // The window is timer paced and always completes, so bbTelemetryTimeoutUs is
+    // a backstop for a stalled DMA only.
     bool telemetryPending;
     bool telemetryWait = false;
     const timeUs_t startTimeUs = micros();
@@ -509,14 +550,25 @@ static bool bbTelemetryWait(void)
 
         telemetryWait |= telemetryPending;
 
-        if (cmpTimeUs(micros(), startTimeUs) > DSHOT_TELEMETRY_TIMEOUT) {
+        if (cmpTimeUs(micros(), startTimeUs) > bbTelemetryTimeoutUs) {
+            // Leave the stream for bbUpdateComplete() to reinitialise, as it does
+            // on every cycle; stopping it here would additionally race
+            // bbDMAIrqHandler() on the pacer TIMx->DIER, which is shared with the
+            // other port group. The buffers may hold a partial frame, so skip
+            // them rather than decode a bad-but-valid GCR frame.
+            //
+            // Mark timeouts only; bbUpdateComplete() counts them in debug[2].
+            // Spinning here is normal - the capture window legitimately overlaps
+            // the next update on high loop rates - so counting every wait would
+            // leave debug[2] permanently nonzero instead of flagging a stall.
+            for (int i = 0; i < usedMotorPorts; i++) {
+                if (bbPorts[i].telemetryPending) {
+                    bbPorts[i].telemetryAborted = true;
+                }
+            }
             break;
         }
     } while (telemetryPending);
-
-    if (telemetryWait) {
-        DEBUG_SET(DEBUG_DSHOT_TELEMETRY_COUNTS, 2, debug[2] + 1);
-    }
 
     return telemetryWait;
 }
@@ -543,6 +595,11 @@ static bool bbDecodeTelemetry(void)
         }
 #endif
         for (int motorIndex = 0; motorIndex < MAX_SUPPORTED_MOTORS && motorIndex < dshotMotorCount; motorIndex++) {
+            if (bbMotors[motorIndex].bbPort->telemetryAborted) {
+                // Aborted reception; already counted in debug[2] by bbUpdateComplete().
+                // Don't bump debug[1] (missing-edge) - an abort is not a missing edge.
+                continue;
+            }
 #ifdef STM32F4
             uint32_t rawValue = decode_bb_bitband(
                 bbMotors[motorIndex].bbPort->portInputBuffer,
@@ -555,10 +612,10 @@ static bool bbDecodeTelemetry(void)
                 bbMotors[motorIndex].pinIndex);
 #endif
             if (rawValue == DSHOT_TELEMETRY_NOEDGE) {
-                DEBUG_SET(DEBUG_DSHOT_TELEMETRY_COUNTS, 1, debug[1] + 1);
+                DEBUG_SET(DEBUG_DSHOT_TELEMETRY_COUNTS, 1, debug[1] + 1);  //!< Missing Edge Count
                 continue;
             }
-            DEBUG_SET(DEBUG_DSHOT_TELEMETRY_COUNTS, 0, debug[0] + 1);
+            DEBUG_SET(DEBUG_DSHOT_TELEMETRY_COUNTS, 0, debug[0] + 1);  //!< Telemetry Packets Read
             dshotTelemetryState.readCount++;
 
             if (rawValue != DSHOT_TELEMETRY_INVALID) {
@@ -577,6 +634,10 @@ static bool bbDecodeTelemetry(void)
         }
 
         dshotTelemetryState.rawValueState = DSHOT_RAW_VALUE_STATE_NOT_PROCESSED;
+
+        for (int i = 0; i < usedMotorPorts; i++) {
+            bbPorts[i].telemetryAborted = false;
+        }
     }
 #endif
 
@@ -620,8 +681,48 @@ static void bbWrite(uint8_t motorIndex, float value)
     bbWriteInt(motorIndex, lrintf(value));
 }
 
+// Count the port groups whose last frame failed in debug[2], so that a log that
+// keeps it at zero shows the bitbang DMA ran clean: a capture that timed out in
+// bbTelemetryWait(), a DMA transfer error, or an output frame that never
+// completed. Runs before the command gating in bbUpdateComplete(), as
+// bbDecodeTelemetry() clears telemetryAborted whether or not a frame is sent.
+// Each failure counts once, however many updates the port takes to recover.
+static void bbCheckLastFrame(void)
+{
+    const timeUs_t nowUs = micros();
+
+    for (int i = 0; i < usedMotorPorts; i++) {
+        bbPort_t *bbPort = &bbPorts[i];
+
+#ifdef USE_DSHOT_TELEMETRY
+        if (useDshotTelemetry) {
+            // The output frame's completion never came, so its stream is stuck
+            // and enabling it as it stands sends nothing; that leaves the motors
+            // without commands and the telemetry without replies. Give the
+            // frame up before the ISR can act on its completion, so the one
+            // raised by stopping the stream starts no capture, and have
+            // bbUpdateComplete() reload the stream.
+            ATOMIC_BLOCK(NVIC_PRIO_MAX) {
+                if (bbPort->direction == DSHOT_BITBANG_DIRECTION_OUTPUT
+                    && bbOutputFrameStalled(bbPort->outputPending, nowUs, lastSendUs, bbOutputTimeoutUs)) {
+                    bbPort->outputPending = false;
+                    bbPort->reinitRequired = true;
+                }
+            }
+        }
+#endif
+
+        if ((bbPort->telemetryAborted || bbPort->reinitRequired) && !bbPort->failureCounted) {
+            bbPort->failureCounted = true;
+            DEBUG_SET(DEBUG_DSHOT_TELEMETRY_COUNTS, 2, debug[2] + 1);  //!< Failed Frame Count
+        }
+    }
+}
+
 static void bbUpdateComplete(void)
 {
+    bbCheckLastFrame();
+
     // If there is a dshot command loaded up, time it correctly with motor update
 
     if (!dshotCommandQueueEmpty()) {
@@ -636,22 +737,48 @@ static void bbUpdateComplete(void)
         SCB_CleanDCache_by_Addr(bbPort->portOutputBuffer, MOTOR_DSHOT_BUF_CACHE_ALIGN_BYTES);
 #endif
 
+        if (bbPort->reinitRequired) {
+            // A DMA transfer error or a stalled frame left the stream's
+            // registers describing a partial transfer. Reload them before
+            // enabling it again; if the stream will not stop, leave the flag up
+            // and retry next cycle.
+            bbPort->outputPending = false;
+            if (!bbSwitchToOutput(bbPort)) {
+                continue;
+            }
+            bbPort->inputActive = false;
+            bbPort->reinitRequired = false;
+        }
+
 #ifdef USE_DSHOT_TELEMETRY
         if (useDshotTelemetry) {
             if (bbPort->direction == DSHOT_BITBANG_DIRECTION_INPUT) {
                 bbPort->inputActive = false;
-                bbSwitchToOutput(bbPort);
+                if (!bbSwitchToOutput(bbPort)) {
+                    // Stream did not stop, so its registers were left alone and
+                    // the port is still an input. Skip the frame rather than
+                    // enable a stream whose configuration was never applied.
+                    continue;
+                }
             }
         } else
 #endif
         {
 #if defined(STM32G4)
             // Using circular mode resets the counter one short, so explicitly reload
-            bbSwitchToOutput(bbPort);
+            if (!bbSwitchToOutput(bbPort)) {
+                continue;
+            }
 #endif
         }
 
+#ifdef USE_DSHOT_TELEMETRY
+        if (useDshotTelemetry) {
+            bbPort->outputPending = true;
+        }
+#endif
         bbDMA_Cmd(bbPort, ENABLE);
+        bbPort->failureCounted = false;
     }
 
     lastSendUs = micros();
@@ -750,6 +877,14 @@ bool dshotBitbangDevInit(motorDevice_t *device, const motorDevConfig_t *motorCon
         const timerHardware_t *timerHardware = timerGetConfiguredByTag(motorConfig->ioTags[reorderedMotorIndex]);
         const IO_t io = IOGetByTag(motorConfig->ioTags[reorderedMotorIndex]);
 
+        if (timerHardware == NULL) {
+            /* not enough motors initialised for the mixer or a break in the motors */
+            device->vTable = NULL;
+            dshotMotorCount = 0;
+            bbStatus = DSHOT_BITBANG_STATUS_MOTOR_PIN_CONFLICT;
+            return false;
+        }
+
         uint8_t output = motorConfig->motorInversion ?  timerHardware->output ^ TIMER_OUTPUT_INVERTED : timerHardware->output;
         bbPuPdMode = (output & TIMER_OUTPUT_INVERTED) ? BB_GPIO_PULLDOWN : BB_GPIO_PULLUP;
 
@@ -774,7 +909,7 @@ bool dshotBitbangDevInit(motorDevice_t *device, const motorDevConfig_t *motorCon
         bbMotors[motorIndex].output = output;
 #if defined(STM32F4)
         bbMotors[motorIndex].iocfg = IO_CONFIG(GPIO_Mode_OUT, GPIO_Speed_50MHz, GPIO_OType_PP, bbPuPdMode);
-#elif defined(STM32F7) || defined(STM32G4) || defined(STM32H7)
+#elif defined(STM32F7) || defined(STM32G4) || defined(STM32H7) || defined(STM32H5) || defined(STM32C5) || defined(STM32N6)
         bbMotors[motorIndex].iocfg = IO_CONFIG(GPIO_MODE_OUTPUT_PP, GPIO_SPEED_FREQ_LOW, bbPuPdMode);
 #endif
 

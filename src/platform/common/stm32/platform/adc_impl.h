@@ -43,13 +43,43 @@
 #else
 #define ADC_TAG_MAP_COUNT 28
 #endif
+#elif defined(X32M7)
+#ifdef USE_ADC_INTERNAL
+#define ADC_TAG_MAP_COUNT 34
+#else
+#define ADC_TAG_MAP_COUNT 31
+#endif
 #elif defined(STM32G4)
 #ifdef USE_ADC_INTERNAL
 #define ADC_TAG_MAP_COUNT 49
 #else
 #define ADC_TAG_MAP_COUNT 47
 #endif
+#elif defined(STM32H5) || defined(STM32C5)
+#ifdef USE_ADC_INTERNAL
+#define ADC_TAG_MAP_COUNT 19
+#else
+#define ADC_TAG_MAP_COUNT 16
+#endif
+#elif defined(STM32N6)
+#ifdef USE_ADC_INTERNAL
+#define ADC_TAG_MAP_COUNT 24
+#else
+#define ADC_TAG_MAP_COUNT 21
+#endif
 #elif defined(APM32F4)
+#define ADC_TAG_MAP_COUNT 16
+#elif defined(GD32F4)
+#define ADC_TAG_MAP_COUNT 16
+#elif defined(GD32H7)
+#define ADC_TAG_MAP_COUNT 21
+#elif defined(CH32H4)
+#ifdef USE_ADC_INTERNAL
+#define ADC_TAG_MAP_COUNT 17
+#else
+#define ADC_TAG_MAP_COUNT 15
+#endif
+#elif defined(UM324xF)
 #define ADC_TAG_MAP_COUNT 16
 #else
 #define ADC_TAG_MAP_COUNT 10
@@ -59,13 +89,25 @@ typedef struct adcTagMap_s {
     ioTag_t tag;
     uint8_t devices;
     uint32_t channel;
-#if defined(STM32H7) || defined(STM32G4) || defined(AT32F435)
+#if defined(STM32H7) || defined(STM32G4) || defined(AT32F435) || defined(STM32H5) || defined(STM32C5) || defined(STM32N6) || defined(UM324xF)
     uint8_t channelOrdinal;
 #endif
 } adcTagMap_t;
 
 // Encoding for adcTagMap_t.devices
 
+#if defined(USE_ADC_DEVICE_0) && !defined(X32M7)
+
+#define ADC_DEVICES_0   (1 << ADCDEV_0)
+#define ADC_DEVICES_1   (1 << ADCDEV_1)
+#define ADC_DEVICES_2   (1 << ADCDEV_2)
+#define ADC_DEVICES_3   (1 << ADCDEV_3)
+#define ADC_DEVICES_4   (1 << ADCDEV_4)
+#define ADC_DEVICES_01  ((1 << ADCDEV_0)|(1 << ADCDEV_1))
+#define ADC_DEVICES_23  ((1 << ADCDEV_2)|(1 << ADCDEV_3))
+#define ADC_DEVICES_012 ((1 << ADCDEV_0)|(1 << ADCDEV_1)|(1 << ADCDEV_2))
+#define ADC_DEVICES_234 ((1 << ADCDEV_2)|(1 << ADCDEV_3)|(1 << ADCDEV_4))
+#else
 #define ADC_DEVICES_1   (1 << ADCDEV_1)
 #define ADC_DEVICES_2   (1 << ADCDEV_2)
 #define ADC_DEVICES_3   (1 << ADCDEV_3)
@@ -75,6 +117,7 @@ typedef struct adcTagMap_s {
 #define ADC_DEVICES_34  ((1 << ADCDEV_3)|(1 << ADCDEV_4))
 #define ADC_DEVICES_123 ((1 << ADCDEV_1)|(1 << ADCDEV_2)|(1 << ADCDEV_3))
 #define ADC_DEVICES_345 ((1 << ADCDEV_3)|(1 << ADCDEV_4)|(1 << ADCDEV_5))
+#endif
 
 typedef struct adcDevice_s {
     ADC_TypeDef* ADCx;
@@ -83,15 +126,15 @@ typedef struct adcDevice_s {
 #endif
 #if !defined(USE_DMA_SPEC)
     dmaResource_t* dmaResource;
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32H7) || defined(STM32G4) || defined(APM32F4)
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32H7) || defined(STM32G4) || defined(STM32H5) || defined(STM32C5) || defined(APM32F4) || defined(STM32N6) || defined(GD32F4) || defined(GD32H7) || defined(UM324xF)
     uint32_t channel;
 #endif
 #endif // !defined(USE_DMA_SPEC)
-#if defined(STM32F7) || defined(STM32H7) || defined(STM32G4) || defined(APM32F4)
+#if defined(STM32F7) || defined(STM32H7) || defined(STM32G4) || defined(STM32H5) || defined(STM32C5) || defined(APM32F4) || defined(STM32N6) || defined(UM324xF)
     ADC_HandleTypeDef ADCHandle;
     DMA_HandleTypeDef DmaHandle;
 #endif
-#if defined(STM32H7) || defined(STM32G4)
+#if defined(STM32H7) || defined(STM32G4) || defined(STM32H5) || defined(STM32C5) || defined(STM32N6) || defined(UM324xF)
     uint8_t irq;
     uint32_t channelBits;
 #endif
@@ -102,10 +145,14 @@ typedef struct adcDevice_s {
 #endif
 
 typedef struct adcOperatingConfig_s {
-    uint32_t adcChannel;        // Channel number for this input. Note that H7 and G4 HAL requires this to be 32-bit encoded number.
+    uint32_t adcChannel;        // Channel number for this input. Note that H7, G4, and N6 HAL requires this to be 32-bit encoded number.
     ioTag_t tag;
     uint8_t dmaIndex;           // index into DMA buffer in case of sparse channels
+#if defined(GD32H7)
+    uint32_t sampleTime;
+#else
     uint8_t sampleTime;
+#endif
     bool enabled;
 #if PLATFORM_TRAIT_ADC_DEVICE
     adcDevice_e adcDevice;      // ADCDEV_x for this input
@@ -184,4 +231,51 @@ void adcGetChannelValues(void);
 #define TEMPSENSOR_CAL1_TEMP               (25U)
 #define TEMPSENSOR_CAL1_V                  (1.27f)
 #define TEMPSENSOR_SLOPE                   (-4.13f /* mV/C */)
+#endif
+
+#ifdef X32M7
+#define VREFINT_EXPECTED                   (1489U)  // The raw ADC reading at 12bit resolution expected for the 1V2 internal ref
+#define VREFINT_CAL_VREF                   (3300U)  // The nominal external Vref+ for the above reading
+#define TEMPSENSOR_CAL_VREFANALOG          (3300U)
+#define TEMPSENSOR_CAL1_TEMP               (30U)
+#define TEMPSENSOR_CAL1_V                  (1.342f)
+#define TEMPSENSOR_SLOPE                   (3.4f /* mV/C */)
+#endif
+
+#ifdef GD32F4
+#define VREFINT_EXPECTED                   (1489U)  // 1.2/3.3*4095
+#define VREFINT_CAL_VREF                   (3300U)
+#define TEMPSENSOR_CAL_VREFANALOG          (3300U)
+#define TEMPSENSOR_CAL1_TEMP               ((int32_t) 25)
+#define TEMPSENSOR_CAL1_V                  (1.40f)
+#define TEMPSENSOR_SLOPE                   (-4.4f) //  mV/C
+#endif
+
+#ifdef GD32H7
+#define VREFINT_EXPECTED                   (1489U)  // 1.2/3.3*4095
+#define VREFINT_CAL_VREF                   (3300U)
+#define TEMPSENSOR_CAL_VREFANALOG          (3300U)
+#define TEMPSENSOR_CAL1_TEMP               ((int32_t) 25)
+#define TEMPSENSOR_CAL2_TEMP               ((int32_t) -40)
+#define TEMPSENSOR_CAL1_ADDR               ((uint16_t*) (0x1FF0F7C0))
+#define TEMPSENSOR_CAL2_ADDR               ((uint16_t*) (0x1FF0F7C2))
+#endif
+
+#ifdef CH32H4
+#define VREFINT_EXPECTED                   (1501U)
+#define VREFINT_CAL_VREF                   (3300U)
+#define TEMPSENSOR_CAL_VREFANALOG          (3300U)
+#define TEMPSENSOR_CAL1_TEMP               (25U)
+#define TEMPSENSOR_CAL1_V                  (1.45f)
+#define TEMPSENSOR_SLOPE                   (4.3f)
+#endif
+
+#ifdef UM324xF
+#define TEMPSENSOR_CAL1_ADDR               ((uint16_t*) (0x40080030))
+#define TEMPSENSOR_CAL2_ADDR               ((uint16_t*) (0x40080032))
+
+#define VREFINT_CAL_VREF                   (3300U)
+#define TEMPSENSOR_CAL_VREFANALOG          (3300U)
+#define TEMPSENSOR_CAL1_TEMP               (30U)//((uint16_t*) (0x40080034))
+#define TEMPSENSOR_CAL2_TEMP               (125U)//((uint16_t*) (0x40080036))
 #endif

@@ -33,7 +33,7 @@
 
 #include "rx/expresslrs_telemetry.h"
 
-#ifdef USE_ELRSV3
+#ifndef USE_ELRSV4
 #define ELRS_OTA_VERSION_ID 3
 #else
 #define ELRS_OTA_VERSION_ID 4
@@ -112,7 +112,7 @@ typedef enum {
     TLM_RATIO_DISARMED, // TLM_RATIO_STD when disarmed, TLM_RATIO_NO_TLM when armed
 } elrsTlmRatio_e;
 
-typedef enum : uint8_t
+typedef enum
 {
     // RATE_MODULATION_BAND_RATE_MODE for ELRS V4
     RATE_LORA_900_25HZ = 0,
@@ -205,7 +205,7 @@ typedef struct elrsFhssConfig_s {
     uint8_t freqCount;
 } elrsFhssConfig_t;
 
-#ifdef USE_ELRSV3
+#ifndef USE_ELRSV4
 
 typedef struct {
     uint8_t uplink_RSSI_1:7,

@@ -41,10 +41,13 @@
 #include "drivers/compass/compass.h"
 #include "drivers/compass/compass_ak8975.h"
 #include "drivers/compass/compass_ak8963.h"
+#include "drivers/compass/compass_ak9916.h"
 #include "drivers/compass/compass_virtual.h"
 #include "drivers/compass/compass_hmc5883l.h"
 #include "drivers/compass/compass_lis2mdl.h"
 #include "drivers/compass/compass_lis3mdl.h"
+#include "drivers/compass/compass_bmm350.h"
+#include "drivers/compass/compass_mmc560x.h"
 #include "drivers/compass/compass_mpu925x_ak8963.h"
 #include "drivers/compass/compass_qmc5883.h"
 #include "drivers/compass/compass_ist8310.h"
@@ -54,8 +57,12 @@
 #include "drivers/time.h"
 
 #include "fc/runtime_config.h"
-
 #include "io/beeper.h"
+
+#if ENABLE_DRONECAN
+#include "io/dronecan/dronecan.h"
+#include "io/dronecan/dronecan_mag.h"
+#endif
 
 #include "pg/pg.h"
 #include "pg/pg_ids.h"
@@ -84,6 +91,7 @@
 static timeUs_t magCalEndTime = 0;
 static bool didMovementStart = false;
 static bool magCalProcessActive = false;
+static bool compassHasBeenCalibrated = false;
 
 static compassBiasEstimator_t compassBiasEstimator;
 
@@ -129,11 +137,11 @@ void pgResetFn_compassConfig(compassConfig_t *compassConfig)
 
 #if defined(USE_SPI_MAG) && (defined(USE_MAG_SPI_HMC5883) || defined(USE_MAG_SPI_AK8963))
     compassConfig->mag_busType = BUS_TYPE_SPI;
-    compassConfig->mag_spi_device = SPI_DEV_TO_CFG(spiDeviceByInstance(MAG_SPI_INSTANCE));
+    compassConfig->mag_spi_device = SPI_DEV_TO_CFG(spiDeviceByInstance((const spiResource_t *)MAG_SPI_INSTANCE));
     compassConfig->mag_spi_csn = IO_TAG(MAG_CS_PIN);
     compassConfig->mag_i2c_device = I2C_DEV_TO_CFG(I2CINVALID);
     compassConfig->mag_i2c_address = 0;
-#elif defined(USE_MAG_HMC5883) || defined(USE_MAG_QMC5883) || defined(USE_MAG_AK8975) || defined(USE_MAG_IST8310) || (defined(USE_MAG_AK8963) && !(defined(USE_GYRO_SPI_MPU6500) || defined(USE_GYRO_SPI_MPU9250)))
+#elif defined(USE_MAG_HMC5883) || defined(USE_MAG_QMC5883L) || defined(USE_MAG_QMC5883P) || defined(USE_MAG_AK8975) || defined(USE_MAG_AK9916) || defined(USE_MAG_IST8310) || defined(USE_MAG_MMC560X) || defined(USE_MAG_BMM350) || (defined(USE_MAG_AK8963) && !(defined(USE_GYRO_SPI_MPU6500) || defined(USE_GYRO_SPI_MPU9250)))
     compassConfig->mag_busType = BUS_TYPE_I2C;
     compassConfig->mag_i2c_device = I2C_DEV_TO_CFG(MAG_I2C_INSTANCE);
     compassConfig->mag_i2c_address = MAG_I2C_ADDRESS;
@@ -143,6 +151,12 @@ void pgResetFn_compassConfig(compassConfig_t *compassConfig)
     compassConfig->mag_busType = BUS_TYPE_MPU_SLAVE;
     compassConfig->mag_i2c_device = I2C_DEV_TO_CFG(I2CINVALID);
     compassConfig->mag_i2c_address = MAG_I2C_ADDRESS;
+    compassConfig->mag_spi_device = SPI_DEV_TO_CFG(SPIINVALID);
+    compassConfig->mag_spi_csn = IO_TAG_NONE;
+#elif defined(USE_VIRTUAL_MAG)
+    compassConfig->mag_busType = BUS_TYPE_NONE;
+    compassConfig->mag_i2c_device = I2C_DEV_TO_CFG(I2CINVALID);
+    compassConfig->mag_i2c_address = 0;
     compassConfig->mag_spi_device = SPI_DEV_TO_CFG(SPIINVALID);
     compassConfig->mag_spi_csn = IO_TAG_NONE;
 #else
@@ -163,6 +177,50 @@ void pgResetFn_compassConfig(compassConfig_t *compassConfig)
 
 static int16_t magADCRaw[XYZ_AXIS_COUNT];
 
+#if ENABLE_DRONECAN
+// Frames older than this are treated as no data, so a dead bus trips the
+// compass task's read-failure path rather than latching the last vector.
+#define DRONECAN_MAG_TIMEOUT_US (500 * 1000)
+
+static bool dronecanMagDevInit(magDev_t *magDev)
+{
+    UNUSED(magDev);
+    return true;
+}
+
+static bool dronecanMagDevRead(magDev_t *magDev, int16_t *magData)
+{
+    UNUSED(magDev);
+
+    int16_t latest[XYZ_AXIS_COUNT];
+    if (!dronecanMagGetLatest(latest)) {
+        return false;
+    }
+
+    if (cmpTimeUs(micros(), dronecanMagLastUpdateUs()) >= DRONECAN_MAG_TIMEOUT_US) {
+        return false;
+    }
+
+    magData[X] = latest[X];
+    magData[Y] = latest[Y];
+    magData[Z] = latest[Z];
+    return true;
+}
+
+static bool dronecanMagDevDetect(magDev_t *magDev)
+{
+    // A DroneCAN mag can't be probed on a bus. dronecanInit() runs before
+    // compassInit() in fc/init.c, so dronecanIsInitialised() already reflects
+    // the enabled flag, a valid node ID and a valid CAN device.
+    if (!dronecanIsInitialised()) {
+        return false;
+    }
+    magDev->init = dronecanMagDevInit;
+    magDev->read = dronecanMagDevRead;
+    return true;
+}
+#endif // ENABLE_DRONECAN
+
 void compassPreInit(void)
 {
 #ifdef USE_SPI
@@ -172,12 +230,24 @@ void compassPreInit(void)
 #endif
 }
 
-#if !defined(SIMULATOR_BUILD)
-static bool compassDetect(magDev_t *magDev, uint8_t *alignment)
+#if !ENABLE_SIMULATOR
+static bool compassDetect(magDev_t *magDev, sensor_align_e *alignment)
 {
     *alignment = MAG_ALIGN;
 
     magSensor_e magHardware = MAG_NONE;
+
+#if ENABLE_DRONECAN
+    // Explicitly-selected only; never part of AUTO probing.
+    if (compassConfig()->mag_hardware == MAG_DRONECAN) {
+        if (dronecanMagDevDetect(magDev)) {
+            detectedSensors[SENSOR_INDEX_MAG] = MAG_DRONECAN;
+            sensorsSet(SENSOR_MAG);
+            return true;
+        }
+        return false;
+    }
+#endif
 
     extDevice_t *dev = &magDev->dev;
     // Associate magnetometer bus with its device
@@ -190,7 +260,9 @@ static bool compassDetect(magDev_t *magDev, uint8_t *alignment)
     switch (compassConfig()->mag_busType) {
 #ifdef USE_I2C
     case BUS_TYPE_I2C:
-        i2cBusSetInstance(dev, compassConfig()->mag_i2c_device);
+        if (!i2cBusSetInstance(dev, compassConfig()->mag_i2c_device)) {
+            return false;
+        }
         dev->busType_u.i2c.address = compassConfig()->mag_i2c_address;
         break;
 #endif
@@ -270,6 +342,22 @@ static bool compassDetect(magDev_t *magDev, uint8_t *alignment)
 #endif
         FALLTHROUGH;
 
+    // MAG_AK9916 must be probed before the AK8975/AK8963 cases: it shares
+    // address 0x0C with them and its WIA1 company id (0x48) is the same byte
+    // they accept as WHO_AM_I, so this driver is identified via WIA2 instead.
+    case MAG_AK9916:
+#ifdef USE_MAG_AK9916
+        if (dev->bus->busType == BUS_TYPE_I2C) {
+            dev->busType_u.i2c.address = compassConfig()->mag_i2c_address;
+        }
+
+        if (ak9916Detect(magDev)) {
+            magHardware = MAG_AK9916;
+            break;
+        }
+#endif
+        FALLTHROUGH;
+
     case MAG_AK8975:
 #ifdef USE_MAG_AK8975
         if (dev->bus->busType == BUS_TYPE_I2C) {
@@ -301,14 +389,27 @@ static bool compassDetect(magDev_t *magDev, uint8_t *alignment)
 #endif
         FALLTHROUGH;
 
-    case MAG_QMC5883:
-#ifdef USE_MAG_QMC5883
+    case MAG_QMC5883L:
+#ifdef USE_MAG_QMC5883L
         if (dev->bus->busType == BUS_TYPE_I2C) {
             dev->busType_u.i2c.address = compassConfig()->mag_i2c_address;
         }
 
-        if (qmc5883Detect(magDev)) {
-            magHardware = MAG_QMC5883;
+        if (qmc5883lDetect(magDev)) {
+            magHardware = MAG_QMC5883L;
+            break;
+        }
+#endif
+        FALLTHROUGH;
+
+    case MAG_QMC5883P:
+#ifdef USE_MAG_QMC5883P
+        if (dev->bus->busType == BUS_TYPE_I2C) {
+            dev->busType_u.i2c.address = compassConfig()->mag_i2c_address;
+        }
+
+        if (qmc5883pDetect(magDev)) {
+            magHardware = MAG_QMC5883P;
             break;
         }
 #endif
@@ -327,7 +428,37 @@ static bool compassDetect(magDev_t *magDev, uint8_t *alignment)
 #endif
         FALLTHROUGH;
 
+    case MAG_MMC560X:
+#ifdef USE_MAG_MMC560X
+        if (dev->bus->busType == BUS_TYPE_I2C) {
+            dev->busType_u.i2c.address = compassConfig()->mag_i2c_address;
+        }
+
+        if (mmc560xDetect(magDev)) {
+            magHardware = MAG_MMC560X;
+            break;
+        }
+#endif
+        FALLTHROUGH;
+
+    case MAG_BMM350:
+#ifdef USE_MAG_BMM350
+        if (dev->bus->busType == BUS_TYPE_I2C) {
+            dev->busType_u.i2c.address = compassConfig()->mag_i2c_address;
+        }
+
+        if (bmm350Detect(magDev)) {
+            magHardware = MAG_BMM350;
+            break;
+        }
+#endif
+        FALLTHROUGH;
+
     case MAG_NONE:
+        magHardware = MAG_NONE;
+        break;
+
+    default:
         magHardware = MAG_NONE;
         break;
     }
@@ -355,12 +486,28 @@ static bool compassDetect(magDev_t *magDev, uint8_t *alignment)
 #else
 static bool compassDetect(magDev_t *dev, sensor_align_e *alignment)
 {
+#if defined(USE_VIRTUAL_MAG)
+    *alignment = ALIGN_DEFAULT; // virtual mag data is already in the body frame
+    if (compassConfig()->mag_hardware != MAG_NONE && virtualMagDetect(dev)) {
+        detectedSensors[SENSOR_INDEX_MAG] = MAG_DEFAULT;
+        sensorsSet(SENSOR_MAG);
+        return true;
+    }
+#endif
     UNUSED(dev);
     UNUSED(alignment);
 
     return false;
 }
-#endif // !SIMULATOR_BUILD
+#endif // !ENABLE_SIMULATOR
+
+static bool compassHasCalibration(void)
+{
+    const flightDynamicsTrims_t *magZero = &compassConfig()->magZero;
+    return (magZero->raw[X] != 0) ||
+           (magZero->raw[Y] != 0) ||
+           (magZero->raw[Z] != 0);
+}
 
 bool compassInit(void)
 {
@@ -373,7 +520,13 @@ bool compassInit(void)
     }
 
     LED1_ON;
-    magDev.init(&magDev);
+    // A driver that cannot initialise its sensor must not leave the mag
+    // reported as an active sensor.
+    if (!magDev.init(&magDev)) {
+        LED1_OFF;
+        sensorsClear(SENSOR_MAG);
+        return false;
+    }
     LED1_OFF;
 
     magDev.magAlignment = alignment;
@@ -382,9 +535,19 @@ bool compassInit(void)
         magDev.magAlignment = compassConfig()->mag_alignment;
     }
 
-    buildRotationMatrixFromAngles(&magDev.rotationMatrix, &compassConfig()->mag_customAlignment);
+    // Custom alignments are applied via a transposed rotation matrix (matrixTrnVectorMul),
+    // which reverses rotation direction. Negate angles for mag so the resulting rotation
+    // matches the user-entered convention and the standard CW alignments.
+    sensorAlignment_t magCustomAlignment = compassConfig()->mag_customAlignment;
+    magCustomAlignment.roll = -magCustomAlignment.roll;
+    magCustomAlignment.pitch = -magCustomAlignment.pitch;
+    magCustomAlignment.yaw = -magCustomAlignment.yaw;
 
-    compassBiasEstimatorInit(&compassBiasEstimator, LAMBDA_MIN, P0);
+    buildRotationMatrixFromAngles(&magDev.rotationMatrix, &magCustomAlignment);
+
+    compassBiasEstimatorInit(&compassBiasEstimator, LAMBDA_MIN, P0);  
+
+    compassHasBeenCalibrated = compassHasCalibration();
 
     if (magDev.magOdrHz) {
         // For Mags that send data at a fixed ODR, we wait some quiet period after a read before checking for new data
@@ -399,9 +562,19 @@ bool compassInit(void)
     return true;
 }
 
-bool compassIsHealthy(void)
+static bool compassIsHealthy(void)
 {
-    return (mag.magADC.x != 0) && (mag.magADC.y != 0) && (mag.magADC.z != 0);
+    return (mag.magADC.x != 0) ||
+           (mag.magADC.y != 0) ||
+           (mag.magADC.z != 0);
+           // fail if all axes report zero, the original isHealthy check
+}
+
+bool compassEnabledAndCalibrated(void)
+{
+    return sensors(SENSOR_MAG)
+        && compassHasBeenCalibrated
+        && compassIsHealthy(); // and appears to have valid data
 }
 
 void compassStartCalibration(void)
@@ -425,10 +598,10 @@ uint32_t compassUpdate(timeUs_t currentTimeUs)
     static timeUs_t previousTaskTimeUs = 0;
     const timeDelta_t dTaskTimeUs = cmpTimeUs(currentTimeUs, previousTaskTimeUs);
     previousTaskTimeUs = currentTimeUs;
-    DEBUG_SET(DEBUG_MAG_TASK_RATE, 6, dTaskTimeUs);
+    DEBUG_SET(DEBUG_MAG_TASK_RATE, 6, dTaskTimeUs);  //!< Task Interval [unit:us]
 
     bool checkBusBusy = busBusy(&magDev.dev, NULL);
-    DEBUG_SET(DEBUG_MAG_TASK_RATE, 4, checkBusBusy);
+    DEBUG_SET(DEBUG_MAG_TASK_RATE, 4, checkBusBusy);  //!< Bus Busy
     if (checkBusBusy) {
         // No action is taken, as the bus was busy.
         schedulerIgnoreTaskExecRate();
@@ -436,7 +609,7 @@ uint32_t compassUpdate(timeUs_t currentTimeUs)
     }
 
     bool checkReadState = !magDev.read(&magDev, magADCRaw);
-    DEBUG_SET(DEBUG_MAG_TASK_RATE, 5, checkReadState);
+    DEBUG_SET(DEBUG_MAG_TASK_RATE, 5, checkReadState);  //!< Read State
     if (checkReadState) {
         // The compass reported no data available to be retrieved; it may use a state engine that has more than one read state
         schedulerIgnoreTaskExecRate();
@@ -492,6 +665,7 @@ uint32_t compassUpdate(timeUs_t currentTimeUs)
                     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
                         magZero->raw[axis] = lrintf(compassBiasEstimator.b[axis]);
                     }
+                    compassHasBeenCalibrated = compassHasCalibration();
                     beeper(BEEPER_GYRO_CALIBRATED); // re-purpose gyro cal success beep
                     saveConfigAndNotify();
                 } else {
@@ -513,12 +687,12 @@ uint32_t compassUpdate(timeUs_t currentTimeUs)
     if (debugMode == DEBUG_MAG_CALIB) {
         for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
             // DEBUG 0-2: magADC.x, magADC.y, magADC.z
-            DEBUG_SET(DEBUG_MAG_CALIB, axis, lrintf(mag.magADC.v[axis]));
+            DEBUG_SET(DEBUG_MAG_CALIB, axis, lrintf(mag.magADC.v[axis]));  //!< [index:0..2] Mag {X|Y|Z}
             // DEBUG 4-6: estimated magnetometer bias, increases above zero when calibration starts
-            DEBUG_SET(DEBUG_MAG_CALIB, axis + 4, lrintf(compassBiasEstimator.b[axis]));
+            DEBUG_SET(DEBUG_MAG_CALIB, axis + 4, lrintf(compassBiasEstimator.b[axis]));  //!< [index:4..6] Estimated Mag Bias {X|Y|Z}
         }
         // DEBUG 3: absolute vector length of magADC, should stay constant independent of the orientation of the quad
-        DEBUG_SET(DEBUG_MAG_CALIB, 3, lrintf(vector3Norm(&mag.magADC)));
+        DEBUG_SET(DEBUG_MAG_CALIB, 3, lrintf(vector3Norm(&mag.magADC)));  //!< Mag Vector Length
         // DEBUG 7: adaptive forgetting factor lambda, only while analysing cal data
         // after the transient phase it should converge to 2000
         // set dsiplayed lambda to zero unless calibrating, to indicate start and finish in Sensors tab
@@ -528,7 +702,7 @@ uint32_t compassUpdate(timeUs_t currentTimeUs)
             const float mapLambdaGain = 1.0f / (1.0f - compassBiasEstimator.lambda_min + 1.0e-6f) * 2.0e3f;
             displayLambdaGain = (compassBiasEstimator.lambda - compassBiasEstimator.lambda_min) * mapLambdaGain;
         }
-        DEBUG_SET(DEBUG_MAG_CALIB, 7, lrintf(displayLambdaGain));
+        DEBUG_SET(DEBUG_MAG_CALIB, 7, lrintf(displayLambdaGain));  //!< Calibration Forgetting Factor
     }
 
     if (debugMode == DEBUG_MAG_TASK_RATE) {
@@ -537,10 +711,10 @@ uint32_t compassUpdate(timeUs_t currentTimeUs)
         previousTimeUs = currentTimeUs;
         const uint16_t actualCompassDataRateHz = 1e6f / dataIntervalUs;
         timeDelta_t executeTimeUs = micros() - currentTimeUs;
-        DEBUG_SET(DEBUG_MAG_TASK_RATE, 0, TASK_COMPASS_RATE_HZ);
-        DEBUG_SET(DEBUG_MAG_TASK_RATE, 1, actualCompassDataRateHz);
-        DEBUG_SET(DEBUG_MAG_TASK_RATE, 2, dataIntervalUs);
-        DEBUG_SET(DEBUG_MAG_TASK_RATE, 3, executeTimeUs); // time in uS to complete the mag task
+        DEBUG_SET(DEBUG_MAG_TASK_RATE, 0, TASK_COMPASS_RATE_HZ);     //!< Task Rate [unit:Hz]
+        DEBUG_SET(DEBUG_MAG_TASK_RATE, 1, actualCompassDataRateHz);  //!< Actual Data Rate [unit:Hz]
+        DEBUG_SET(DEBUG_MAG_TASK_RATE, 2, dataIntervalUs);           //!< Data Interval [unit:us]
+        DEBUG_SET(DEBUG_MAG_TASK_RATE, 3, executeTimeUs);            //!< Task Execute Time [unit:us]
     }
 
     // don't do the next read check until compassReadIntervalUs has expired
