@@ -36,6 +36,7 @@
 #include "config/config_reset.h"
 #include "config/feature.h"
 
+#include "drivers/motor.h"
 #include "drivers/pwm_output.h"
 
 #include "fc/rc_controls.h"
@@ -221,7 +222,8 @@ static int16_t determineServoMiddleOrForwardFromChannel(servoIndex_e servoIndex)
     const uint8_t channelToForwardFrom = servoParams(servoIndex)->forwardFromChannel;
 
     if (channelToForwardFrom != CHANNEL_FORWARDING_DISABLED && channelToForwardFrom < rxRuntimeState.channelCount) {
-        return scaleRangef(constrainf(rcData[channelToForwardFrom], PWM_RANGE_MIN, PWM_RANGE_MAX), PWM_RANGE_MIN, PWM_RANGE_MAX, servoParams(servoIndex)->min, servoParams(servoIndex)->max);
+        // TODO make a struct and function version of scaleRangef to handle this at lower cpu
+        return scaleRangef(constrainf(rcGetChannel(channelToForwardFrom), NORMALISED_RANGE_MIN, NORMALISED_RANGE_MAX), NORMALISED_RANGE_MIN, NORMALISED_RANGE_MAX, servoParams(servoIndex)->min, servoParams(servoIndex)->max);
     }
 
     return servoParams(servoIndex)->middle;
@@ -274,12 +276,30 @@ static void servoConfigureOutput(void)
     }
 }
 
+// check if any servo has individual channel forwarding configured
+static bool hasIndividualServoForwarding(void)
+{
+    for (int index = 0; index < MAX_SUPPORTED_SERVOS; index++) {
+        const uint8_t channelToForwardFrom = servoParams(index)->forwardFromChannel;
+        if (channelToForwardFrom != CHANNEL_FORWARDING_DISABLED) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void servosInit(void)
 {
     // enable servos for mixes that require them. note, this shifts motor counts.
     useServo = mixers[getMixerMode()].useServo;
     // if we want camstab/trig, that also enables servos, even if mixer doesn't
     if (featureIsEnabled(FEATURE_SERVO_TILT) || featureIsEnabled(FEATURE_CHANNEL_FORWARDING)) {
+        useServo = 1;
+    }
+
+    // enable servos if any individual channel forwarding is configured
+    if (hasIndividualServoForwarding()) {
         useServo = 1;
     }
 
@@ -314,7 +334,7 @@ STATIC_UNIT_TESTED void forwardAuxChannelsToServos(uint8_t firstServoIndex)
     int channelOffset = servoConfig()->channelForwardingStartChannel;
     const int maxAuxChannelCount = MIN(MAX_AUX_CHANNEL_COUNT, rxConfig()->max_aux_channel);
     for (int servoOffset = 0; servoOffset < maxAuxChannelCount && channelOffset < MAX_SUPPORTED_RC_CHANNEL_COUNT; servoOffset++) {
-        servoWrite(firstServoIndex + servoOffset, rcData[channelOffset++]);
+        servoWrite(firstServoIndex + servoOffset, rcNormToUs(rcGetChannel(channelOffset++)));
     }
 }
 
@@ -417,6 +437,13 @@ void writeServos(void)
     }
 }
 
+#define SERVO_MIXER_INPUT_RANGE 500
+
+static int16_t servoRcInput(rc_alias_e channel)
+{
+    return lrintf((rcGetChannel(channel) - rcUsToNorm(rxConfig()->midrc)) * SERVO_MIXER_INPUT_RANGE);
+}
+
 void servoMixer(void)
 {
     int16_t input[INPUT_SOURCE_COUNT]; // Range [-500:+500]
@@ -424,9 +451,9 @@ void servoMixer(void)
 
     if (FLIGHT_MODE(PASSTHRU_MODE)) {
         // Direct passthru from RX
-        input[INPUT_STABILIZED_ROLL] = rcCommand[ROLL];
-        input[INPUT_STABILIZED_PITCH] = rcCommand[PITCH];
-        input[INPUT_STABILIZED_YAW] = rcCommand[YAW];
+        input[INPUT_STABILIZED_ROLL] = lrintf(rcCommand[ROLL] * SERVO_MIXER_INPUT_RANGE);
+        input[INPUT_STABILIZED_PITCH] = lrintf(rcCommand[PITCH] * SERVO_MIXER_INPUT_RANGE);
+        input[INPUT_STABILIZED_YAW] = lrintf(rcCommand[YAW] * SERVO_MIXER_INPUT_RANGE);
     } else {
         // Assisted modes (gyro only or gyro+acc according to AUX configuration in Gui
         input[INPUT_STABILIZED_ROLL] = pidData[FD_ROLL].Sum * PID_SERVO_MIXER_SCALING;
@@ -434,7 +461,7 @@ void servoMixer(void)
         input[INPUT_STABILIZED_YAW] = pidData[FD_YAW].Sum * PID_SERVO_MIXER_SCALING;
 
         // Reverse yaw servo when inverted in 3D mode
-        if (featureIsEnabled(FEATURE_3D) && (rcData[THROTTLE] < rxConfig()->midrc)) {
+        if (featureIsEnabled(FEATURE_3D) && (rcGetChannel(THROTTLE) < rcUsToNorm(rxConfig()->midrc))) {
             input[INPUT_STABILIZED_YAW] *= -1;
         }
     }
@@ -442,22 +469,18 @@ void servoMixer(void)
     input[INPUT_GIMBAL_PITCH] = scaleRange(attitude.values.pitch, -1800, 1800, -500, +500);
     input[INPUT_GIMBAL_ROLL] = scaleRange(attitude.values.roll, -1800, 1800, -500, +500);
 
-    input[INPUT_STABILIZED_THROTTLE] = motor[0] - 1000 - 500;  // Since it derives from rcCommand or mincommand and must be [-500:+500]
+    // with no motor device (servo-only throttle) there is nothing to convert through, motor[0] is microseconds for PWM
+    const float throttleMotor = motorDeviceCount() ? motorConvertToExternal(motor[0]) : motor[0];
+    input[INPUT_STABILIZED_THROTTLE] = throttleMotor - PWM_RANGE_MIDDLE;  // Since it derives from rcCommand or mincommand and must be [-500:+500]
 
-    // center the RC input value around the RC middle value
-    // by subtracting the RC middle value from the RC input value, we get:
-    // data - middle = input
-    // 2000 - 1500 = +500
-    // 1500 - 1500 = 0
-    // 1000 - 1500 = -500
-    input[INPUT_RC_ROLL]     = rcData[ROLL]     - rxConfig()->midrc;
-    input[INPUT_RC_PITCH]    = rcData[PITCH]    - rxConfig()->midrc;
-    input[INPUT_RC_YAW]      = rcData[YAW]      - rxConfig()->midrc;
-    input[INPUT_RC_THROTTLE] = rcData[THROTTLE] - rxConfig()->midrc;
-    input[INPUT_RC_AUX1]     = rcData[AUX1]     - rxConfig()->midrc;
-    input[INPUT_RC_AUX2]     = rcData[AUX2]     - rxConfig()->midrc;
-    input[INPUT_RC_AUX3]     = rcData[AUX3]     - rxConfig()->midrc;
-    input[INPUT_RC_AUX4]     = rcData[AUX4]     - rxConfig()->midrc;
+    input[INPUT_RC_ROLL]     = servoRcInput(ROLL);
+    input[INPUT_RC_PITCH]    = servoRcInput(PITCH);
+    input[INPUT_RC_YAW]      = servoRcInput(YAW);
+    input[INPUT_RC_THROTTLE] = servoRcInput(THROTTLE);
+    input[INPUT_RC_AUX1]     = servoRcInput(AUX1);
+    input[INPUT_RC_AUX2]     = servoRcInput(AUX2);
+    input[INPUT_RC_AUX3]     = servoRcInput(AUX3);
+    input[INPUT_RC_AUX4]     = servoRcInput(AUX4);
 
     for (int i = 0; i < MAX_SUPPORTED_SERVOS; i++) {
         servo[i] = 0;
@@ -521,6 +544,8 @@ static void servoTable(void)
     */
 
     default:
+        // run servo mixer for all other frame types (e.g. quads with individual servo forwarding)
+        servoMixer();
         break;
     }
 
@@ -552,17 +577,18 @@ bool isMixerUsingServos(void)
     return useServo;
 }
 
-static biquadFilter_t servoFilter[MAX_SUPPORTED_SERVOS];
+static svfLowpassFilter_t servoFilter[MAX_SUPPORTED_SERVOS];
 
 void servosFilterInit(void)
 {
     if (servoConfig()->servo_lowpass_freq) {
         for (int servoIdx = 0; servoIdx < MAX_SUPPORTED_SERVOS; servoIdx++) {
-            biquadFilterInitLPF(&servoFilter[servoIdx], servoConfig()->servo_lowpass_freq, targetPidLooptime);
+            svfLowpassFilterInit(&servoFilter[servoIdx], servoConfig()->servo_lowpass_freq, targetPidLooptime * 1e-6f);
         }
     }
 
 }
+
 static void filterServos(void)
 {
 #if defined(MIXER_DEBUG)
@@ -570,7 +596,7 @@ static void filterServos(void)
 #endif
     if (servoConfig()->servo_lowpass_freq) {
         for (int servoIdx = 0; servoIdx < MAX_SUPPORTED_SERVOS; servoIdx++) {
-            servo[servoIdx] = lrintf(biquadFilterApply(&servoFilter[servoIdx], (float)servo[servoIdx]));
+            servo[servoIdx] = lrintf(svfLowpassFilterApply(&servoFilter[servoIdx], (float)servo[servoIdx]));
             // Sanity check
             servo[servoIdx] = constrain(servo[servoIdx], servoParams(servoIdx)->min, servoParams(servoIdx)->max);
         }

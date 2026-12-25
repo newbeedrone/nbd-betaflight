@@ -34,6 +34,7 @@
 #include "platform.h"
 
 #ifdef USE_DYN_NOTCH_FILTER
+#include "build/build_config.h"
 #include "build/debug.h"
 
 #include "common/axis.h"
@@ -87,6 +88,7 @@
 #define DYN_NOTCH_CALC_TICKS       (XYZ_AXIS_COUNT * STEP_COUNT) // 3 axes and 4 steps per axis
 #define DYN_NOTCH_OSD_MIN_THROTTLE 20
 #define DYN_NOTCH_UPDATE_MIN_HZ    2000
+#define DYN_NOTCH_FLOOR_MIN_HZ     60  // exclude freq range which contains quad motion from noise estimate
 
 typedef enum {
 
@@ -124,8 +126,8 @@ typedef struct dynNotch_s {
     int maxCenterFreq;
     float centerFreq[XYZ_AXIS_COUNT][DYN_NOTCH_COUNT_MAX];
 
-    timeUs_t looptimeUs;
-    biquadFilter_t notch[XYZ_AXIS_COUNT][DYN_NOTCH_COUNT_MAX];
+    float dt;
+    svfNotchFilter_t notch[XYZ_AXIS_COUNT][DYN_NOTCH_COUNT_MAX];
 
 } dynNotch_t;
 
@@ -134,7 +136,7 @@ static FAST_DATA_ZERO_INIT dynNotch_t dynNotch;
 
 // accumulator for oversampled data => less aliasing and noise
 static FAST_DATA_ZERO_INIT int   sampleIndex;
-static FAST_DATA_ZERO_INIT int   sampleCount;
+STATIC_UNIT_TESTED FAST_DATA_ZERO_INIT int sampleCount;
 static FAST_DATA_ZERO_INIT float sampleCountRcp;
 static FAST_DATA_ZERO_INIT float sampleAccumulator[XYZ_AXIS_COUNT];
 
@@ -150,20 +152,33 @@ static FAST_DATA_ZERO_INIT float   sdftSampleRateHz;
 static FAST_DATA_ZERO_INIT float   sdftResolutionHz;
 static FAST_DATA_ZERO_INIT int     sdftStartBin;
 static FAST_DATA_ZERO_INIT int     sdftEndBin;
+static FAST_DATA_ZERO_INIT int     sdftFloorStartBin;
 static FAST_DATA_ZERO_INIT float   sdftNoiseThreshold;
 static FAST_DATA_ZERO_INIT float   pt1LooptimeS;
 
-void dynNotchInit(const dynNotchConfig_t *config, const timeUs_t targetLooptimeUs)
-{
-    // dynNotchUpdate() is running at looprateHz (which is the PID looprate aka. 1e6f / gyro.targetLooptime)
-    const float looprateHz = 1.0f / targetLooptimeUs * 1e6f;
-    const float nyquistHz = looprateHz / 2.0f;
+// Reset the sampling buffers and the state machine
+static void resetState(void);
 
-    // Disable dynamic notch if dynNotchUpdate() would run at less than 2kHz
-    if (looprateHz < DYN_NOTCH_UPDATE_MIN_HZ) {
+bool dynNotchUpdateRateSupported(const timeUs_t looptimeUs)
+{
+    return looptimeUs != 0 && looptimeUs <= (1000000U / DYN_NOTCH_UPDATE_MIN_HZ);
+}
+
+void dynNotchInit(const dynNotchConfig_t *config, const timeUs_t looptimeUs)
+{
+    // Disable dynamic notch if dynNotchUpdate() would run at less than 2kHz.
+    // Use the integer looptime for the boundary check to avoid floating-point
+    // rounding disabling the filter at exactly 500us / 2kHz.
+    if (!dynNotchUpdateRateSupported(looptimeUs)) {
         dynNotch.count = 0;
         return;
     }
+
+    const float dt = looptimeUs * 1e-6f;
+
+    // dynNotchUpdate() is running at looprateHz (which is the PID looprate aka. 1e6f / gyro.targetLooptime)
+    const float looprateHz = 1e6f / looptimeUs;
+    const float nyquistHz = looprateHz / 2.0f;
 
     // If dynamic notch is available, initialise so it can be activated at any time
     dynNotch.q = config->dyn_notch_q / 100.0f;
@@ -171,10 +186,16 @@ void dynNotchInit(const dynNotchConfig_t *config, const timeUs_t targetLooptimeU
     dynNotch.maxHz = MAX(dynNotch.minHz, config->dyn_notch_max_hz);
     dynNotch.maxHz = MIN(dynNotch.maxHz, nyquistHz); // Ensure to not go above the nyquist limit
     dynNotch.count = config->dyn_notch_count;
-    dynNotch.looptimeUs = targetLooptimeUs;
+    dynNotch.dt = dt;
     dynNotch.maxCenterFreq = 0;
 
-    sampleCount = MAX(1, nyquistHz / dynNotch.maxHz); // maxHz = 600 & looprateHz = 8000 -> sampleCount = 6
+    // sampleCount = int(nyquistHz / maxHz) = int(1e6 / (2 * looptimeUs * maxHz)), computed in pure integer math.
+    // A float quotient can land just below an exact integer (e.g. 3999.9998 / 500 -> 7 instead of 8), and with
+    // -funsafe-math-optimizations the result may differ between compilers and targets.
+    // The unclamped config max is used: if it exceeds nyquist the quotient is 0 and MAX() yields 1,
+    // the same result as dividing by the nyquist-clamped dynNotch.maxHz.
+    const uint32_t maxHzConfig = MAX(config->dyn_notch_min_hz, config->dyn_notch_max_hz);
+    sampleCount = maxHzConfig ? MAX(1U, 1000000U / (2U * looptimeUs * maxHzConfig)) : 1; // maxHz = 600 & looprateHz = 8000 -> sampleCount = 6
     sampleCountRcp = 1.0f / sampleCount;
 
     sdftSampleRateHz = looprateHz / sampleCount;
@@ -188,7 +209,17 @@ void dynNotchInit(const dynNotchConfig_t *config, const timeUs_t targetLooptimeU
     sdftResolutionHz = sdftSampleRateHz / SDFT_SAMPLE_SIZE; // 18.5hz per bin at 8k and 600Hz maxHz
     sdftStartBin = MAX(1, lrintf(dynNotch.minHz / sdftResolutionHz)); // can't use bin 0 because it is DC.
     sdftEndBin = MIN(SDFT_BIN_COUNT - 1, lrintf(dynNotch.maxHz / sdftResolutionHz)); // can't use more than SDFT_BIN_COUNT bins.
+
+    // The noise floor is averaged over [sdftFloorStartBin, sdftEndBin] to exclude the motion region
+    // Fall back to the whole range if excluding it would leave too few bins to average
+    sdftFloorStartBin = MAX(sdftStartBin, lrintf(DYN_NOTCH_FLOOR_MIN_HZ / sdftResolutionHz));
+    if (sdftFloorStartBin > sdftEndBin - 3) {
+        sdftFloorStartBin = sdftStartBin;
+    }
+
     pt1LooptimeS = DYN_NOTCH_CALC_TICKS / looprateHz;
+
+    resetState();
 
     for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
         sdftInit(&sdft[axis], sdftStartBin, sdftEndBin, sampleCount);
@@ -198,8 +229,26 @@ void dynNotchInit(const dynNotchConfig_t *config, const timeUs_t targetLooptimeU
         for (int p = 0; p < dynNotch.count; p++) {
             // any init value is fine, but evenly spreading centerFreqs across frequency range makes notches stick to peaks quicker
             dynNotch.centerFreq[axis][p] = (p + 0.5f) * (dynNotch.maxHz - dynNotch.minHz) / (float)dynNotch.count + dynNotch.minHz;
-            biquadFilterInit(&dynNotch.notch[axis][p], dynNotch.centerFreq[axis][p], dynNotch.looptimeUs, dynNotch.q, FILTER_NOTCH, 1.0f);
+            svfNotchInit(&dynNotch.notch[axis][p], dynNotch.centerFreq[axis][p], dt, dynNotch.q);
         }
+    }
+}
+
+static void resetState(void)
+{
+    sampleIndex = 0;
+    state.tick = 0;
+    state.step = 0;
+    state.axis = 0;
+
+    for (int axis = 0; axis < XYZ_AXIS_COUNT; axis++) {
+        sampleAccumulator[axis] = 0.0f;
+        sampleAvg[axis] = 0.0f;
+    }
+
+    for (int p = 0; p < DYN_NOTCH_COUNT_MAX; p++) {
+        peaks[p].bin = 0;
+        peaks[p].value = 0.0f;
     }
 }
 
@@ -224,7 +273,7 @@ FAST_CODE void dynNotchUpdate(void)
             sampleAvg[axis] = sampleAccumulator[axis] * sampleCountRcp;
             sampleAccumulator[axis] = 0;
             if (axis == gyro.gyroDebugAxis) {
-                DEBUG_SET(DEBUG_FFT, 2, lrintf(sampleAvg[axis]));
+                DEBUG_SET(DEBUG_FFT, 2, lrintf(sampleAvg[axis]));  //!< Gyro Downsampled (dbg-axis) [unit:dps]
             }
         }
 
@@ -250,14 +299,14 @@ FAST_CODE void dynNotchUpdate(void)
 }
 
 // Find frequency peaks and update filters
-static FAST_CODE_NOINLINE void dynNotchProcess(void)
+static FAST_CODE_NOINLINE_CRITICAL void dynNotchProcess(void)
 {
     uint32_t startTime = 0;
     if (debugMode == DEBUG_FFT_TIME) {
         startTime = micros();
     }
 
-    DEBUG_SET(DEBUG_FFT_TIME, 0, state.step);
+    DEBUG_SET(DEBUG_FFT_TIME, 0, state.step);  //!< Active Calculation Step [enum:step_e]
 
     switch (state.step) {
 
@@ -265,13 +314,13 @@ static FAST_CODE_NOINLINE void dynNotchProcess(void)
         {
             sdftWinSq(&sdft[state.axis], sdftData);
 
-            // Get total vibrational power in dyn notch range for noise floor estimate in STEP_CALC_FREQUENCIES
+            // Get total vibrational power for the noise floor estimate in STEP_CALC_FREQUENCIES
             sdftNoiseThreshold = 0.0f;
-            for (int bin = sdftStartBin; bin <= sdftEndBin; bin++) {
+            for (int bin = sdftFloorStartBin; bin <= sdftEndBin; bin++) {
                 sdftNoiseThreshold += sdftData[bin];  // sdftData contains power spectral density
             }
 
-            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);
+            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);  //!< Step Duration [unit:us]
 
             break;
         }
@@ -316,7 +365,7 @@ static FAST_CODE_NOINLINE void dynNotchProcess(void)
                 }
             }
 
-            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);
+            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);  //!< Step Duration [unit:us]
 
             break;
         }
@@ -325,14 +374,14 @@ static FAST_CODE_NOINLINE void dynNotchProcess(void)
             // Approximate noise floor (= average power spectral density in dyn notch range, excluding peaks)
             int peakCount = 0;
             for (int p = 0; p < dynNotch.count; p++) {
-                if (peaks[p].bin != 0) {
+                if (peaks[p].bin > sdftFloorStartBin) { // a peak on the first floor bin has its lower neighbour outside the sum
                     sdftNoiseThreshold -= 0.75f * sdftData[peaks[p].bin - 1];
                     sdftNoiseThreshold -= sdftData[peaks[p].bin];
                     sdftNoiseThreshold -= 0.75f * sdftData[peaks[p].bin + 1];
                     peakCount++;
                 }
             }
-            sdftNoiseThreshold /= sdftEndBin - sdftStartBin - peakCount + 1;
+            sdftNoiseThreshold /= sdftEndBin - sdftFloorStartBin - peakCount + 1;
 
             // A noise threshold 2 times the noise floor prevents peak tracking being too sensitive to noise
             sdftNoiseThreshold *= 2.0f;
@@ -376,12 +425,12 @@ static FAST_CODE_NOINLINE void dynNotchProcess(void)
             if (state.axis == gyro.gyroDebugAxis) {
                 for (int p = 0; p < dynNotch.count && p < DYN_NOTCH_COUNT_MAX; p++) {
                     // debug channel 0 is reserved for pre DN gyro
-                    DEBUG_SET(DEBUG_FFT_FREQ, p + 1, lrintf(dynNotch.centerFreq[state.axis][p]));
+                    DEBUG_SET(DEBUG_FFT_FREQ, p + 1, lrintf(dynNotch.centerFreq[state.axis][p]));  //!< [index:1..7] Notch {1|2|3|4|5|6|7} Center Frequency (dbg-axis) [unit:Hz]
                 }
-                DEBUG_SET(DEBUG_DYN_LPF, 1, lrintf(dynNotch.centerFreq[state.axis][0]));
+                DEBUG_SET(DEBUG_DYN_LPF, 1, lrintf(dynNotch.centerFreq[state.axis][0]));  //!< Notch 1 Center Frequency (dbg-axis) [unit:Hz]
             }
 
-            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);
+            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);  //!< Step Duration [unit:us]
 
             break;
         }
@@ -390,11 +439,11 @@ static FAST_CODE_NOINLINE void dynNotchProcess(void)
             for (int p = 0; p < dynNotch.count; p++) {
                 // Only update notch filter coefficients if the corresponding peak got its center frequency updated in the previous step
                 if (peaks[p].bin != 0 && peaks[p].value > sdftNoiseThreshold) {
-                    biquadFilterUpdate(&dynNotch.notch[state.axis][p], dynNotch.centerFreq[state.axis][p], dynNotch.looptimeUs, dynNotch.q, FILTER_NOTCH, 1.0f);
+                    svfNotchUpdate(&dynNotch.notch[state.axis][p], dynNotch.centerFreq[state.axis][p], dynNotch.dt, dynNotch.q);
                 }
             }
 
-            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);
+            DEBUG_SET(DEBUG_FFT_TIME, 1, micros() - startTime);  //!< Step Duration [unit:us]
 
             state.axis = (state.axis + 1) % XYZ_AXIS_COUNT;
         }
@@ -406,7 +455,7 @@ static FAST_CODE_NOINLINE void dynNotchProcess(void)
 FAST_CODE float dynNotchFilter(const int axis, float value)
 {
     for (int p = 0; p < dynNotch.count; p++) {
-        value = biquadFilterApplyDF1(&dynNotch.notch[axis][p], value);
+        value = svfNotchApply(&dynNotch.notch[axis][p], value);
     }
 
     return value;

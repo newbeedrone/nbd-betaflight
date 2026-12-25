@@ -24,6 +24,7 @@
 #include "platform.h"
 
 #include "io/serial.h"
+#include "scheduler/scheduler.h"
 #include "serial.h"
 
 void serialPrint(serialPort_t *instance, const char *str)
@@ -76,7 +77,7 @@ uint8_t serialRead(serialPort_t *instance)
 
 void serialSetBaudRate(serialPort_t *instance, uint32_t baudRate)
 {
-    //vTable->serialSetBaudRate is NULL for SIMULATOR_BUILD, because the TCP port is used
+    //vTable->serialSetBaudRate is NULL for simulator builds, because the TCP port is used
     if (instance->vTable->serialSetBaudRate != NULL) {
         instance->vTable->serialSetBaudRate(instance, baudRate);
     }
@@ -90,6 +91,20 @@ bool isSerialTransmitBufferEmpty(const serialPort_t *instance)
 void serialSetMode(serialPort_t *instance, portMode_e mode)
 {
     instance->vTable->setMode(instance, mode);
+}
+
+void serialSetIdleCallback(serialPort_t *instance, serialIdleCallbackPtr callback)
+{
+    if (!instance) {
+        return;
+    }
+#ifdef USE_PLATFORM_UART_IDLE_CALLBACK
+    if (instance->vTable->setIdleCallback) {
+        instance->vTable->setIdleCallback(instance, callback);
+        return;
+    }
+#endif
+    instance->idleCallback = callback;
 }
 
 void serialSetCtrlLineStateCb(serialPort_t *serialPort, void (*cb)(void *context, uint16_t ctrlLineState), void *context)
@@ -131,7 +146,17 @@ void serialWriteBuf(serialPort_t *instance, const uint8_t *data, int count)
 
 void serialWriteBufBlocking(serialPort_t *instance, const uint8_t *data, int count)
 {
-    while (serialTxBytesFree(instance) < (uint32_t)count) /* NOP */;
+#if defined(USE_VCP) && defined(PLATFORM_VCP_WRITE_BUF_HANDLES_BACKPRESSURE)
+    if (instance->identifier == SERIAL_PORT_USB_VCP && instance->vTable->writeBuf) {
+        // Let the VCP writer apply its timeout even when the queue is full.
+        serialWriteBuf(instance, data, count);
+        return;
+    }
+#endif
+    while (serialTxBytesFree(instance) < (uint32_t)count) {
+        // Waiting on TX backpressure is not task execution time.
+        schedulerIgnoreTaskExecTime();
+    }
     serialWriteBuf(instance, data, count);
 }
 

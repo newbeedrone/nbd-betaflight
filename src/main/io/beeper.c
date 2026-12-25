@@ -45,6 +45,8 @@
 #include "io/statusindicator.h"
 #include "io/vtx_control.h"
 
+#include "msp/msp_serial.h"
+
 #ifdef USE_GPS
 #include "io/gps.h"
 #endif
@@ -91,6 +93,20 @@ static timeUs_t lastDshotBeaconCommandTimeUs;
 #ifdef USE_BEEPER
 
 STATIC_ASSERT(BEEPER_ALL - 1 < sizeof(uint32_t) * 8, "BEEPER_GET_FLAG bits exceeded");
+
+static bool beeperUsbSuppressed(void)
+{
+    // BEEPER_USB ("ON_USB") silences the beeper on the bench when powered via USB with
+    // no battery present. usbCableIsActive() is the literal detection, immune to gaps in
+    // MSP polling and non-latching (unlike usbCableIsInserted(), which stays true for the
+    // rest of the session after a single bench connection on targets without a USB detect
+    // pin — see #15477); mspSerialIsConfiguratorActive() covers wireless MSP links. The
+    // battery check preserves in-flight beeper behavior regardless of USB/configurator
+    // state (see betaflight#15423 - PR #14976 regression).
+    return (beeperConfig()->beeper_off_flags & BEEPER_GET_FLAG(BEEPER_USB))
+        && getBatteryState() == BATTERY_NOT_PRESENT
+        && (usbCableIsActive() || mspSerialIsConfiguratorActive());
+}
 
 /* Beeper Sound Sequences: (Square wave generation)
  * Sequence must end with 0xFF or 0xFE. 0xFE repeats the sequence from
@@ -254,8 +270,7 @@ static const beeperTableEntry_t *beeperFind(beeperMode_e mode)
 void beeper(beeperMode_e mode)
 {
     if (mode == BEEPER_SILENCE
-        || ((beeperConfig()->beeper_off_flags & BEEPER_GET_FLAG(BEEPER_USB))
-            && getBatteryState() == BATTERY_NOT_PRESENT )
+        || beeperUsbSuppressed()
         || IS_RC_MODE_ACTIVE(BOXBEEPERMUTE) ) {
         beeperSilence();
         return;
@@ -421,7 +436,7 @@ void beeperUpdate(timeUs_t currentTimeUs)
 #endif
 
     // Drive ESC beacons when requested:
-    //  - RX link lost while USB is disconnected (field retrieval), or
+    //  - RX link lost while configurator is not active (field retrieval), or
     //  - RX_SET via AUX with an active RX link (user-triggered beacon)
 #ifdef USE_DSHOT
     static const timeDelta_t dshotBeaconIntervalUs = DSHOT_BEACON_MODE_INTERVAL_US;
@@ -429,20 +444,26 @@ void beeperUpdate(timeUs_t currentTimeUs)
     bool dshotBeaconRequested = false;
 
     if (!areMotorsRunning()) {
-        const beeperMode_e activeMode = currentBeeperEntry ? currentBeeperEntry->mode : BEEPER_SILENCE;
-        const bool usbIn = usbCableIsInserted();
-
-        // Drive the ESC beacon whenever the beeper has entered the RX_LOST sequence.
-        if (activeMode == BEEPER_RX_LOST
-            && !usbIn
+        // Taken from the failsafe state, not from currentBeeperEntry: keying the beacon off
+        // the piezo sequence meant anything silencing the beeper (BEEPER MUTE switch held
+        // through the RX loss, BEEPER_USB suppression) also silenced the lost-model finder.
+        // NOTE: the two beacon paths intentionally use different USB-suppression criteria.
+        // RX_LOST is a lost-model finder, so it is silenced whenever a configurator is
+        // attached (bench environment) regardless of the BEEPER_USB flag — you never want
+        // it screaming on the desk, but it must still fire in the field with no link.
+        if (failsafeIsMonitoring() && !failsafeIsReceivingRxData()
+            && !mspSerialIsConfiguratorActive()
             && !(beeperConfig()->dshotBeaconOffFlags & BEEPER_GET_FLAG(BEEPER_RX_LOST)) ) {
             dshotBeaconRequested = true;
         }
 
         // Allow user-triggered beacon via AUX switch while the RX link is healthy.
+        // Unlike RX_LOST above, this is a deliberate user action, so it is only suppressed
+        // when the user opted in via the BEEPER_USB flag (through beeperUsbSuppressed()).
         if (IS_RC_MODE_ACTIVE(BOXBEEPERON)
             && failsafeIsReceivingRxData()
-            && !(beeperConfig()->dshotBeaconOffFlags & BEEPER_GET_FLAG(BEEPER_RX_SET)) ) {
+            && !(beeperConfig()->dshotBeaconOffFlags & BEEPER_GET_FLAG(BEEPER_RX_SET))
+            && !beeperUsbSuppressed() ) {
             dshotBeaconRequested = true;
         }
     }
@@ -456,16 +477,24 @@ void beeperUpdate(timeUs_t currentTimeUs)
                 lastDshotBeaconCommandTimeUs = currentTimeUs;
                 dshotCommandWrite(ALL_MOTORS, getMotorCount(), beeperConfig()->dshotBeaconTone, DSHOT_CMD_TYPE_INLINE);
             }
-        } else {
-            // make sure lastDshotBeaconCommandTimeUs is valid when DSHOT_BEACON_GUARD_DELAY_US elapses
-            lastDshotBeaconCommandTimeUs = currentTimeUs - dshotBeaconIntervalUs;
         }
+    }
+
+    // Clamp the beacon timestamp to prevent 35-minute overflow
+    // Handle both never-sent (zero) and stale timestamps
+    timeDelta_t age = cmpTimeUs(currentTimeUs, lastDshotBeaconCommandTimeUs);
+    if (age < 0 || age > BEACON_MAX_AGE_US) {
+        lastDshotBeaconCommandTimeUs = currentTimeUs - BEACON_MAX_AGE_US;
     }
 #endif
     // Note: DShot beacon handling above must run even if no beeper sequence is active.
     // Beeper routine doesn't need to update if there aren't any sounds ongoing
     if (currentBeeperEntry == NULL) {
-        schedulerIgnoreTaskExecTime();
+        /* Don't call schedulerIgnoreTaskExecTime() here. The DShot beacon handling above runs on
+         * every call, so this path is not meaningfully shorter than the peak, and as it is the
+         * only path taken while idle, ignoring it would freeze the scheduler's duration estimate
+         * at whatever was learnt during the last beep sequence, making the task perpetually late.
+         */
         return;
     }
 
@@ -484,7 +513,8 @@ void beeperUpdate(timeUs_t currentTimeUs)
         }
         FALLTHROUGH;
     case BeepOn:
-        if (!(beeperConfig()->beeper_off_flags & BEEPER_GET_FLAG(currentBeeperEntry->mode))) {
+        if (!(beeperConfig()->beeper_off_flags & BEEPER_GET_FLAG(currentBeeperEntry->mode))
+            && !beeperUsbSuppressed()) {
             BEEP_ON;
             beeperIsOn = true;
             visualBeep = true;

@@ -61,6 +61,8 @@ static uint8_t APP_Tx_Buffer[APP_TX_DATA_SIZE];
 static uint32_t APP_Tx_ptr_out = 0;
 static uint32_t APP_Tx_ptr_in = 0;
 
+#define CDC_SEND_TIMEOUT_MS 2
+
 /* Private function prototypes -----------------------------------------------*/
 static uint16_t VCP_Init(void);
 static uint16_t VCP_DeInit(void);
@@ -181,13 +183,35 @@ static uint16_t VCP_Ctrl(uint32_t Cmd, uint8_t* Buf, uint32_t Len)
  *******************************************************************************/
 uint32_t CDC_Send_DATA(const uint8_t *ptrBuffer, uint32_t sendLength)
 {
-    VCP_DataTx(ptrBuffer, sendLength);
-    return sendLength;
+    return VCP_DataTx(ptrBuffer, sendLength);
+}
+
+// Note: in this stack APP_Rx_* is the MCU -> host (transmit) ring.
+// APP_Rx_ptr_in is only advanced by the caller's context and APP_Rx_ptr_out
+// (advanced by the USB IRQ) is read once, so no locking is needed.
+static uint32_t txRingUsed(void)
+{
+    const uint32_t out = APP_Rx_ptr_out;
+    return (APP_Rx_ptr_in + APP_RX_DATA_SIZE - out) % APP_RX_DATA_SIZE;
+}
+
+// Bytes not yet delivered to the host. The CDC core advances APP_Rx_ptr_out
+// when it starts an IN transfer, not when it completes, so the ring reads
+// empty while the final packet (or its ZLP) is still in flight. Count one
+// extra byte until the endpoint goes idle. Sample the ring before the
+// endpoint state (both volatile): once the ring reads empty its last transfer
+// has already started, so USB_Tx_State is either still busy or genuinely
+// done. The reverse order could see idle, then a transfer start, then empty.
+uint32_t CDC_Send_BytesPending(void)
+{
+    const uint32_t pending = txRingUsed();
+    return pending + (USB_Tx_State != 0 ? 1 : 0);
 }
 
 uint32_t CDC_Send_FreeBytes(void)
 {
-    return APP_RX_DATA_SIZE - CDC_Receive_BytesAvailable();
+    // One slot is reserved to tell a full ring from an empty one.
+    return (APP_RX_DATA_SIZE - 1) - txRingUsed();
 }
 
 /**
@@ -195,7 +219,8 @@ uint32_t CDC_Send_FreeBytes(void)
  *         CDC data to be sent to the Host (app) over USB
  * @param  Buf: Buffer of data to be sent
  * @param  Len: Number of data to be sent (in bytes)
- * @retval Result of the operation: USBD_OK if all operations are OK else VCP_FAIL
+ * @retval Number of bytes actually queued for transmission; less than Len on
+ *         backpressure timeout.
  */
 static uint16_t VCP_DataTx(const uint8_t* Buf, uint32_t Len)
 {
@@ -203,20 +228,32 @@ static uint16_t VCP_DataTx(const uint8_t* Buf, uint32_t Len)
         make sure that any paragraph end frame is not in play
         could just check for: USB_CDC_ZLP, but better to be safe
         and wait for any existing transmission to complete.
-    */
-    while (USB_Tx_State != 0);
 
-    for (uint32_t i = 0; i < Len; i++) {
-        // Stall if the ring buffer is full
+        Bounded to 2ms: host may not be polling the IN endpoint yet (e.g. at connect).
+        Subtraction form avoids millis() wraparound false-triggering the deadline.
+    */
+    uint32_t start = millis();
+    while (USB_Tx_State != 0) {
+        if (millis() - start >= CDC_SEND_TIMEOUT_MS) {
+            return 0;
+        }
+    }
+
+    uint32_t i;
+    for (i = 0; i < Len; i++) {
+        // Bounded to 2ms per byte; return partial count on timeout.
+        start = millis();
         while (((APP_Rx_ptr_in + 1) % APP_RX_DATA_SIZE) == APP_Rx_ptr_out) {
-            delay(1);
+            if (millis() - start >= CDC_SEND_TIMEOUT_MS) {
+                return i;
+            }
         }
 
         APP_Rx_Buffer[APP_Rx_ptr_in] = Buf[i];
         APP_Rx_ptr_in = (APP_Rx_ptr_in + 1) % APP_RX_DATA_SIZE;
     }
 
-    return USBD_OK;
+    return i;
 }
 
 /*******************************************************************************

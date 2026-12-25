@@ -22,6 +22,11 @@
 
 #include "pg/pg.h"
 
+#define MOTOR_POLE_COUNT_MIN 4
+#define MOTOR_IDLE_MAX 2000
+#define MOTOR_PWM_RATE_MIN 200
+#define MOTOR_PWM_RATE_MAX 32000
+
 #include "drivers/io.h"
 
 #if !defined(BRUSHED_MOTORS_PWM_RATE)
@@ -72,9 +77,6 @@ typedef struct motorDevConfig_s {
     uint8_t  useDshotTelemetry;
     uint8_t  useDshotEdt;
     ioTag_t  ioTags[MAX_SUPPORTED_MOTORS];
-#ifdef USE_BRUSHED_FLIPOVERAFTERCRASH
-    ioTag_t  reverseTag;
-#endif
     uint8_t  motorTransportProtocol;
     uint8_t  useDshotBitbang;
     uint8_t  useDshotBitbangedTimer;

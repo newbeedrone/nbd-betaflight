@@ -34,42 +34,64 @@ static uint8_t i2cRegisteredDeviceCount = 0;
 
 bool i2cBusWriteRegister(const extDevice_t *dev, uint8_t reg, uint8_t data)
 {
+    if (!dev->bus) {
+        return false;
+    }
     return i2cWrite(dev->bus->busType_u.i2c.device, dev->busType_u.i2c.address, reg, data);
 }
 
 bool i2cBusWriteRegisterStart(const extDevice_t *dev, uint8_t reg, uint8_t data)
 {
-    // Need a static value, not on the stack
-    static uint8_t byte;
+    // Each controller can read its payload after this function returns.
+    static uint8_t writeByte[I2CDEV_COUNT];
 
-    if (i2cBusy(dev->bus->busType_u.i2c.device, NULL)) {
+    if (!dev->bus) {
         return false;
     }
 
-    byte = data;
+    const i2cDevice_e device = dev->bus->busType_u.i2c.device;
+    if ((unsigned)device >= I2CDEV_COUNT || i2cBusy(device, NULL)) {
+        return false;
+    }
 
-    return i2cWriteBuffer(dev->bus->busType_u.i2c.device, dev->busType_u.i2c.address, reg, sizeof(byte), &byte);
+    writeByte[device] = data;
+
+    return i2cWriteBuffer(device, dev->busType_u.i2c.address, reg, sizeof(writeByte[device]), &writeByte[device]);
 }
 
 bool i2cBusReadRegisterBuffer(const extDevice_t *dev, uint8_t reg, uint8_t *data, uint8_t length)
 {
+    if (!dev->bus) {
+        return false;
+    }
     return i2cRead(dev->bus->busType_u.i2c.device, dev->busType_u.i2c.address, reg, length, data);
 }
 
 uint8_t i2cBusReadRegister(const extDevice_t *dev, uint8_t reg)
 {
-    uint8_t data;
-    i2cRead(dev->bus->busType_u.i2c.device, dev->busType_u.i2c.address, reg, 1, &data);
+    uint8_t data = 0xFF;
+    if (dev->bus) {
+        i2cRead(dev->bus->busType_u.i2c.device, dev->busType_u.i2c.address, reg, 1, &data);
+    }
     return data;
 }
 
 bool i2cBusReadRegisterBufferStart(const extDevice_t *dev, uint8_t reg, uint8_t *data, uint8_t length)
 {
+    if (!dev->bus) {
+        return false;
+    }
     return i2cReadBuffer(dev->bus->busType_u.i2c.device, dev->busType_u.i2c.address, reg, length, data);
 }
 
 bool i2cBusBusy(const extDevice_t *dev, bool *error)
 {
+    if (!dev->bus) {
+        if (error) {
+            *error = true;
+        }
+        return true;
+    }
     return i2cBusy(dev->bus->busType_u.i2c.device, error);
 }
 

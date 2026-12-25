@@ -78,9 +78,14 @@ struct {
     // Macronix MX25L6406E
     // Datasheet: https://www.macronix.com/Lists/Datasheet/Attachments/7370/MX25L6406E,%203V,%2064Mb,%20v1.9.pdf
     { 0xC22017, 86, 33, 128, 256 },
+    // Macronix MX25L12806E
+    { 0xC22018, 120, 50, 256, 256 },
     // Macronix MX25L25635E
     // Datasheet: https://www.macronix.com/Lists/Datasheet/Attachments/7331/MX25L25635E,%203V,%20256Mb,%20v1.3.pdf
     { 0xC22019, 80, 50, 512, 256 },
+    // Macronix MX25L12845G
+    // Datasheet: https://www.macronix.com/Lists/Datasheet/Attachments/8740/MX25L12845G,%203V,%20128Mb,%20v1.8.pdf
+    { 0xC22018, 120, 50, 256, 256 },
     // Micron M25P16
     // Datasheet: https://www.micron.com/-/media/client/global/documents/products/data-sheet/nor-flash/serial-nor/m25p/m25p16.pdf
     { 0x202015, 25, 20, 32, 256 },
@@ -109,8 +114,6 @@ struct {
     // Datasheet: https://www.winbond.com/resource-files/W25Q64JW%20RevE%2003102021%20Plus.pdf
     { 0xEF6017, 104, 50, 128, 256 }, // W25Q64JW-IQ/JQ
     { 0xEF8017, 104, 50, 128, 256 }, // W25Q64JW-IM/JM*
-    // BY25Q64
-    { 0x684017, 108, 54, 128, 256 },// BY25Q64
     // Winbond W25Q128
     // Datasheet: https://www.winbond.com/resource-files/w25q128fv%20rev.l%2008242015.pdf
     { 0xEF4018, 104, 50, 256, 256 },
@@ -141,9 +144,56 @@ struct {
     // BergMicro W25Q32
     // Datasheet: https://www.winbond.com/resource-files/w25q32jv%20dtr%20revf%2002242017.pdf?__locale=zh_TW
     { 0xE04016, 133, 50, 1024, 16 },
+    // BOYAMICRO BY25Q64
+    { 0x684017, 108, 54, 128, 256 },// BY25Q64
+    // Datasheet: https://www.boyamicro.com/storage/upload/pdf/BY25Q64ES.pdf
     // XMC XM25QH256B
     // Datasheet: https://www.xmcwh.com/uploads/499/XM25QU256B.pdf
     { 0x206019, 166, 80, 8192, 16 },
+    // GigaDevice GD25Q16E
+    // Datasheet: https://download.gigadevice.com/Datasheet/DS-00473-GD25Q16E-Rev1.3.pdf
+    { 0xC84015, 104, 50, 32, 256 },
+    // Zetta ZD25WQ32CEIGR
+    // Datasheet: http://en.zettadevice.com/uploads/files/1009/WQ32C/1665301640977617c282766299.pdf
+    { 0xBA6016, 104, 50, 64, 256 },
+    // GD25Q128
+    // Datasheet: https://download.gigadevice.com/Datasheet/DS-00480-GD25Q128E-Rev1.4.pdf
+    { 0xC84018, 104, 80, 4096, 16 },
+    // Boyamicro BY25Q128ES
+    // Datasheet: https://www.lcsc.com/datasheet/C49023667.pdf
+    { 0x684018, 104, 50, 256, 256 },
+    // FMSH FM25Q64A
+    // Datasheet: https://www.fmsh.com/nvm/FM25Q64AI3_ds_eng.pdf
+    { 0xA14017, 80, 66, 128, 256 },
+    // FMSH FM25Q128A
+    // Datasheet: https://www.fmsh.com/nvm/FM25Q128AI3_ds_eng.pdf
+    { 0xA14018, 80, 50, 256, 256 },
+    // FMSH FM25Q256
+    // Datasheet: https://www.fmsh.com/65eecc76-e5cc-265f-bb24-3bed4f4bd25f/
+    { 0xA14019, 80, 50, 512, 256 },
+    // XTX XT25F128F
+    // Datasheet: https://www.xtxtech.com/Products/info_productModel_XT25F128FSSIGT.html
+    { 0x0B4018, 96, 80, 256, 256 },
+    //Giantec GT25Q80A
+    //Datasheet: https://www.giantec-semi.com/uploads/pdf/250709/GT25Q80A%20DS_V2.1.pdf
+    {0xC46014, 104, 104, 16, 256},
+    //Giantec GT25Q16A
+    //Datasheet: https://www.giantec-semi.com/uploads/pdf/250709/GT25Q16A%20U%20DS_V2.2.pdf
+    {0xC46015, 104, 104, 32, 256},
+    //Giantec GT25Q32A
+    //Datasheet:https://www.giantec-semi.com/uploads/pdf/260327/gg/GT25Q32A%20U%20DS_V2.4.pdf
+    {0xC46016, 90, 90, 64, 256},
+    //Giantec GT25Q64EZ
+    //Datasheet:https://www.giantec-semi.com/norxp/556
+    {0x1C7117, 104, 50, 128, 256},
+    //Giantec GT25Q128EZ
+    //Datasheet:https://www.giantec-semi.com/norxp/556
+    {0x1C7118, 104, 50, 256, 256},
+    //Giantec GT25Q256EZ
+    //Datasheet:https://www.giantec-semi.com/norxp/556
+    {0xC44019, 104, 50, 512, 256},
+     // Fudan Micro FM25LQ128I3
+    { 0xA16018, 104, 50, 256, 256 },
     // End of list
     { 0x000000, 0, 0, 0, 0 }
 };

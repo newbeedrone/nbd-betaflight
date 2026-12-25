@@ -28,9 +28,14 @@
 
 #ifdef USE_FLASH_CHIP
 
+#include "common/utils.h"
+
 #include "drivers/flash/flash.h"
+#include "drivers/flash/flash_fm25v02a.h"
 #include "drivers/flash/flash_impl.h"
 #include "drivers/flash/flash_m25p16.h"
+#include "drivers/flash/flash_mt29f.h"
+#include "drivers/flash/flash_mx66uw1g45g.h"
 #include "drivers/flash/flash_w25n.h"
 #include "drivers/flash/flash_w25q128fv.h"
 #include "drivers/flash/flash_w25m.h"
@@ -102,89 +107,113 @@ MMFLASH_CODE_NOINLINE static bool flashOctoSpiInit(const flashConfig_t *flashCon
     }
 #endif
 
-    OCTOSPI_TypeDef *instance = octoSpiInstanceByDevice(OCTOSPI_CFG_TO_DEV(flashConfig->octoSpiDevice));
+    octoSpiResource_t *instance = octoSpiInstanceByDevice(OCTOSPI_CFG_TO_DEV(flashConfig->octoSpiDevice));
 
     flashDevice.io.handle.octoSpi = instance;
     flashDevice.io.mode = FLASHIO_OCTOSPI;
 
-    if (memoryMappedModeEnabledOnBoot) {
-        flashMemoryMappedModeDisable();
+    // Build-time-selected chips that cannot be JEDEC-probed via 1/4-line RDID
+    // (e.g., flashes configured by the bootloader in 8-line OPI mode). These
+    // are selected via OCTOSPI_FLASH_CHIP=<name> in the per-config config.mk,
+    // which emits the corresponding OCTOSPI_FLASH_CHIP_<name> marker. Run
+    // before disabling memory-mapped mode so the bootloader's setup is
+    // preserved and the chip stays addressable.
+#if defined(OCTOSPI_FLASH_CHIP_MX66UW1G45G) && defined(USE_FLASH_MX66UW1G45G)
+    if (!detected && memoryMappedModeEnabledOnBoot) {
+        if (mx66uw1g45g_identify(&flashDevice, MX66UW1G45G_JEDEC_ID)) {
+            flashDevice.geometry.jedecId = MX66UW1G45G_JEDEC_ID;
+            detected = true;
+        }
     }
+#endif
 
-    do {
+    if (!detected) {
+        if (memoryMappedModeEnabledOnBoot) {
+            flashMemoryMappedModeDisable();
+        }
+
+        do {
 #ifdef USE_OCTOSPI_EXPERIMENTAL
-        if (!memoryMappedMode) {
-            octoSpiSetDivisor(instance, OCTOSPI_CLOCK_INITIALISATION);
-        }
+            if (!memoryMappedModeEnabledOnBoot) {
+                octoSpiSetDivisor(instance, OCTOSPI_CLOCK_INITIALISATION);
+            }
 #endif
-        // for the memory-mapped use-case, we rely on the bootloader to have already selected the correct speed for the flash chip.
+            // for the memory-mapped use-case, we rely on the bootloader to have already selected the correct speed for the flash chip.
 
-        // 3 bytes for what we need, but some IC's need 8 dummy cycles after the instruction, so read 4 and make two attempts to
-        // assemble the chip id from the response.
-        uint8_t readIdResponse[4];
+            // 3 bytes for what we need, but some IC's need 8 dummy cycles after the instruction, so read 4 and make two attempts to
+            // assemble the chip id from the response.
+            uint8_t readIdResponse[4];
 
-        bool status = false;
-        switch (phase) {
-        case TRY_1LINE:
-            status = octoSpiReceive1LINE(instance, FLASH_INSTRUCTION_RDID, 0, readIdResponse, 4);
-            break;
-        case TRY_4LINE:
-            status = octoSpiReceive4LINES(instance, FLASH_INSTRUCTION_RDID, 2, readIdResponse, 3);
-            break;
-        default:
-            break;
-        }
-
-        if (!status) {
-            phase++;
-            continue;
-        }
-
-#ifdef USE_OCTOSPI_EXPERIMENTAL
-        if (!memoryMappedModeEnabledOnBoot) {
-            octoSpiSetDivisor(instance, OCTOSPI_CLOCK_ULTRAFAST);
-        }
-#endif
-
-        for (uint8_t offset = 0; offset <= 1 && !detected; offset++) {
-#if defined(USE_FLASH_W25N01G) || defined(USE_FLASH_W25N02K) || defined(USE_FLASH_W25Q128FV) || defined(USE_FLASH_W25M02G)
-            uint32_t jedecID = (readIdResponse[offset + 0] << 16) | (readIdResponse[offset + 1] << 8) | (readIdResponse[offset + 2]);
-#endif
-
-            if (offset == 0) {
-#if defined(USE_FLASH_W25Q128FV)
-                if (!detected && w25q128fv_identify(&flashDevice, jedecID)) {
-                    detected = true;
-                }
-#endif
+            bool status = false;
+            switch (phase) {
+            case TRY_1LINE:
+                status = octoSpiReceive1LINE(instance, FLASH_INSTRUCTION_RDID, 0, readIdResponse, 4);
+                break;
+            case TRY_4LINE:
+                status = octoSpiReceive4LINES(instance, FLASH_INSTRUCTION_RDID, 2, readIdResponse, 3);
+                break;
+            default:
+                break;
             }
 
-            if (offset == 1) {
+            if (!status) {
+                phase++;
+                continue;
+            }
+
 #ifdef USE_OCTOSPI_EXPERIMENTAL
-                if (!memoryMappedModeEnabledOnBoot) {
-                    // These flash chips DO NOT support memory mapped mode; suitable flash read commands must be available.
-#if defined(USE_FLASH_W25N01G) || defined(USE_FLASH_W25N02K)
-                    if (!detected && w25n_identify(&flashDevice, jedecID)) {
+            if (!memoryMappedModeEnabledOnBoot) {
+                octoSpiSetDivisor(instance, OCTOSPI_CLOCK_ULTRAFAST);
+            }
+#endif
+
+            for (uint8_t offset = 0; offset <= 1 && !detected; offset++) {
+                uint32_t jedecID = (readIdResponse[offset + 0] << 16) | (readIdResponse[offset + 1] << 8) | (readIdResponse[offset + 2]);
+
+                if (offset == 0) {
+#if defined(USE_FLASH_W25Q128FV)
+                    if (!detected && w25q128fv_identify(&flashDevice, jedecID)) {
                         detected = true;
                     }
+#endif
+                }
+
+                if (offset == 1) {
+#ifdef USE_OCTOSPI_EXPERIMENTAL
+                    if (!memoryMappedModeEnabledOnBoot) {
+                        // These flash chips DO NOT support memory mapped mode; suitable flash read commands must be available.
+#if defined(USE_FLASH_W25N01G) || defined(USE_FLASH_W25N02K)
+                        if (!detected && w25n_identify(&flashDevice, jedecID)) {
+                            detected = true;
+                        }
 #endif
 #if defined(USE_FLASH_W25M02G)
-                    if (!detected && w25m_identify(&flashDevice, jedecID)) {
-                        detected = true;
+                        if (!detected && w25m_identify(&flashDevice, jedecID)) {
+                            detected = true;
+                        }
+#endif
+#if defined(USE_FLASH_MT29F)
+                        if (!detected && mt29f_identify(&flashDevice, jedecID)) {
+                            detected = true;
+                        }
+#endif
                     }
 #endif
                 }
-#endif
+
+                if (detected) {
+                    flashDevice.geometry.jedecId = jedecID;
+                }
             }
+            phase++;
+        } while (phase != BAIL && !detected);
+
+        if (memoryMappedModeEnabledOnBoot) {
+            flashMemoryMappedModeEnable();
         }
-        phase++;
-    } while (phase != BAIL && !detected);
-
-    if (memoryMappedModeEnabledOnBoot) {
-        flashMemoryMappedModeEnable();
     }
-    return detected;
 
+    return detected;
 }
 #endif // USE_FLASH_OCTOSPI
 
@@ -204,7 +233,7 @@ static bool flashQuadSpiInit(const flashConfig_t *flashConfig)
     }
 
     // Set the callback argument when calling back to this driver for DMA completion
-    dev->callbackArg = (uint32_t)&flashDevice;
+    dev->callbackArg = (uintptr_t)&flashDevice;
 
 
 #if defined(QUADSPI_TRAIT_CS_SOFTWARE)
@@ -279,6 +308,11 @@ static bool flashQuadSpiInit(const flashConfig_t *flashConfig)
                     detected = true;
                 }
 #endif
+#if defined(USE_FLASH_MT29F)
+                if (!detected && mt29f_identify(&flashDevice, jedecID)) {
+                    detected = true;
+                }
+#endif
             }
 
             if (detected) {
@@ -339,8 +373,26 @@ static bool flashSpiInit(const flashConfig_t *flashConfig)
     // Manufacturer, memory type, and capacity
     uint32_t jedecID = (readIdResponse[0] << 16) | (readIdResponse[1] << 8) | (readIdResponse[2]);
 
+#ifdef USE_FLASH_FM25V02A
+    /*
+     * FM25V02A places its manufacturer in JEDEC bank 7, so its first six
+     * RDID bytes are continuation code 0x7F.  Read and verify the complete
+     * nine-byte ID only when the short probe has that prefix.  Matching only
+     * 0x7F7F7F would alias every compatible bank-7 F-RAM.
+     */
+    if (readIdResponse[0] == 0x7F && readIdResponse[1] == 0x7F
+        && readIdResponse[2] == 0x7F && readIdResponse[3] == 0x7F) {
+        uint8_t framDeviceId[FM25V02A_DEVICE_ID_LENGTH] = { 0 };
+        spiReadRegBuf(dev, FLASH_INSTRUCTION_RDID, framDeviceId, sizeof(framDeviceId));
+        if (fm25v02a_identify(&flashDevice, framDeviceId, sizeof(framDeviceId))) {
+            jedecID = flashDevice.geometry.jedecId;
+            detected = true;
+        }
+    }
+#endif
+
 #ifdef USE_FLASH_M25P16
-    if (m25p16_identify(&flashDevice, jedecID)) {
+    if (!detected && m25p16_identify(&flashDevice, jedecID)) {
         detected = true;
     }
 #endif
@@ -364,6 +416,12 @@ static bool flashSpiInit(const flashConfig_t *flashConfig)
 
 #ifdef USE_FLASH_W25M02G
     if (!detected && w25m_identify(&flashDevice, jedecID)) {
+        detected = true;
+    }
+#endif
+
+#ifdef USE_FLASH_MT29F
+    if (!detected && mt29f_identify(&flashDevice, jedecID)) {
         detected = true;
     }
 #endif
@@ -425,7 +483,12 @@ static bool flashDeviceInit(const flashConfig_t *flashConfig)
         flashDevice.vTable->configure(&flashDevice, configurationFlags);
     }
 
-    return haveFlash;
+    /*
+     * configure() predates drivers that can discover a part and then find it
+     * unusable, so it cannot return a status.  Such drivers invalidate their
+     * geometry; do not report a zero-sized device as successfully initialized.
+     */
+    return haveFlash && flashDevice.geometry.totalSize > 0;
 }
 
 MMFLASH_CODE bool flashIsReady(void)
@@ -438,14 +501,48 @@ MMFLASH_CODE bool flashWaitForReady(void)
     return flashDevice.vTable->waitForReady(&flashDevice);
 }
 
-static bool flashWaitForReadyOrFail(void)
+MMFLASH_CODE static void flashExternalWriteFailed(void)
+{
+#ifdef USE_FLASH_MEMORY_MAPPED
+    // failureMode lives in XIP. When this trips from a save/erase
+    // loop inside the MMFLASH window, the call to failureMode would
+    // fault. Re-engage memory-mapped mode (best-effort — the chip
+    // may already be in a bad state) so the failure handler is
+    // reachable. Gated on the runtime boot state so the non-MM
+    // experimental path (flashOctoSpiInit under
+    // USE_OCTOSPI_EXPERIMENTAL) does not reconfigure the
+    // controller or unmask IRQs when MM was never enabled.
+    if (isMemoryMappedModeEnabledOnBoot()) {
+        flashMemoryMappedModeEnable();
+    }
+#endif
+
+    failureMode(FAILURE_EXTERNAL_FLASH_WRITE_FAILED);
+}
+
+MMFLASH_CODE bool flashIsReadyOrFail(void)
+{
+    if (flashIsReady()) {
+        flashDevice.timeoutAt = 0;
+        return true;
+    }
+
+    if (flashDevice.timeoutAt && cmp32(microsISR() / 1000, flashDevice.timeoutAt) >= 0) {
+        flashExternalWriteFailed();
+        return false;
+    }
+
+    return false;
+}
+
+MMFLASH_CODE static bool flashWaitForReadyOrFail(void)
 {
     if (!flashDevice.vTable->waitForReady) {
         return true;
     }
 
     if (!flashDevice.vTable->waitForReady(&flashDevice)) {
-        failureMode(FAILURE_EXTERNAL_FLASH_WRITE_FAILED);
+        flashExternalWriteFailed();
         return false;
     }
 
@@ -466,10 +563,6 @@ void flashEraseCompletely(void)
 {
     flashDevice.callback = NULL;
     flashDevice.vTable->eraseCompletely(&flashDevice);
-
-    if (!flashWaitForReadyOrFail()) {
-        return;
-    }
 }
 
 /* The callback, if provided, will receive the totoal number of bytes transfered
@@ -482,10 +575,19 @@ MMFLASH_CODE void flashPageProgramBegin(uint32_t address, void (*callback)(uintp
 
 MMFLASH_CODE uint32_t flashPageProgramContinue(const uint8_t **buffers, uint32_t *bufferSizes, uint32_t bufferCount)
 {
-    uint32_t maxBytesToWrite = flashDevice.geometry.pageSize - (flashDevice.currentWriteAddress % flashDevice.geometry.pageSize);
-
-    if (bufferCount == 0) {
+    if (!buffers || !bufferSizes || bufferCount == 0) {
         return 0;
+    }
+
+    uint32_t maxBytesToWrite;
+    if (flashDevice.geometry.flashType == FLASH_TYPE_FRAM) {
+        if (flashDevice.currentWriteAddress >= flashDevice.geometry.totalSize) {
+            return 0;
+        }
+        // F-RAM has no program-page boundary; only stop at the end of the array.
+        maxBytesToWrite = flashDevice.geometry.totalSize - flashDevice.currentWriteAddress;
+    } else {
+        maxBytesToWrite = flashDevice.geometry.pageSize - (flashDevice.currentWriteAddress % flashDevice.geometry.pageSize);
     }
 
     if (bufferSizes[0] >= maxBytesToWrite) {
@@ -539,6 +641,20 @@ const flashGeometry_t *flashGetGeometry(void)
     return &noFlashGeometry;
 }
 
+const char *flashTypeGetName(flashType_e type)
+{
+    switch (type) {
+    case FLASH_TYPE_NOR:
+        return "NOR";
+    case FLASH_TYPE_NAND:
+        return "NAND";
+    case FLASH_TYPE_FRAM:
+        return "FRAM";
+    }
+
+    return "UNKNOWN";
+}
+
 /*
  * Flash partitioning
  *
@@ -554,7 +670,7 @@ const flashGeometry_t *flashGetGeometry(void)
 
 static void flashConfigurePartitions(void)
 {
-#if defined(FIRMWARE_SIZE) || defined(CONFIG_IN_EXTERNAL_FLASH) || defined(USE_FLASHFS)
+#if defined(FIRMWARE_SIZE) || defined(CONFIG_IN_EXTERNAL_FLASH) || defined(CONFIG_IN_MEMORY_MAPPED_FLASH) || defined(USE_FLASHFS)
     const flashGeometry_t *flashGeometry = flashGetGeometry();
     if (flashGeometry->totalSize == 0) {
         return;

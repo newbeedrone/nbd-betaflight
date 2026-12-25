@@ -27,15 +27,9 @@
 
 #ifdef USE_FLASH_W25N
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-#include "flash.h"
-#include "flash_impl.h"
-#include "flash_w25n.h"
-========
 #include "drivers/flash/flash.h"
 #include "drivers/flash/flash_impl.h"
 #include "drivers/flash/flash_w25n.h"
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 #include "drivers/bus_spi.h"
 #include "drivers/bus_quadspi.h"
 #include "drivers/io.h"
@@ -43,30 +37,22 @@
 
 // BB replacement area
 #define W25N_BB_MARKER_BLOCKS           1
-#define W25N_BB_REPLACEMENT_BLOCKS      20
+#define W25N_BB_REPLACEMENT_BLOCKS      (fdevice->geometry.bbReplacementBlocks)
 #define W25N_BB_MANAGEMENT_BLOCKS       (W25N_BB_REPLACEMENT_BLOCKS + W25N_BB_MARKER_BLOCKS)
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-// blocks are zero-based index
-#define W25N_BB_REPLACEMENT_START_BLOCK (fdevice->geometry.sectors - W25N_BB_REPLACEMENT_BLOCKS)
-#define W25N_BB_MANAGEMENT_START_BLOCK  (fdevice->geometry.sectors - W25N_BB_MANAGEMENT_BLOCKS)
-========
 // blocks are zero-based index; when negative, it is from end of flash
 #define W25N_BB_MANAGEMENT_START_BLOCK  (-W25N_BB_MANAGEMENT_BLOCKS)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 
 // Instructions
 
 #define W25N_INSTRUCTION_RDID             0x9F
 #define W25N_INSTRUCTION_DEVICE_RESET     0xFF
-#define W25N_INSTRUCTION_READ_STATUS_REG  0x05
+#define W25N_INSTRUCTION_READ_STATUS_REG  g_readStatusReg
 #define W25N_INSTRUCTION_READ_STATUS_ALTERNATE_REG  0x0F
-#define W25N_INSTRUCTION_WRITE_STATUS_REG 0x01
+#define W25N_INSTRUCTION_WRITE_STATUS_REG g_writeStatusReg
 #define W25N_INSTRUCTION_WRITE_STATUS_ALTERNATE_REG 0x1F
 #define W25N_INSTRUCTION_WRITE_ENABLE     0x06
 #define W25N_INSTRUCTION_DIE_SELECT       0xC2
 #define W25N_INSTRUCTION_BLOCK_ERASE      0xD8
-#define W25N_INSTRUCTION_READ_BBM_LUT     0xA5
-#define W25N_INSTRUCTION_BB_MANAGEMENT    0xA1
 #define W25N_INSTRUCTION_PROGRAM_DATA_LOAD        0x02
 #define W25N_INSTRUCTION_RANDOM_PROGRAM_DATA_LOAD 0x84
 #define W25N_INSTRUCTION_PROGRAM_EXECUTE  0x10
@@ -93,7 +79,7 @@
 
 // Bits in config/status register 2 (W25N_CONF_REG)
 #define W25N_CONFIG_ECC_ENABLE         (1 << 4)
-#define W25N_CONFIG_BUFFER_READ_MODE   (1 << 3)
+#define W25N_CONFIG_BUFFER_READ_MODE   (fdevice->geometry.bufReadModeSet << 2)
 
 // Bits in config/status register 3 (W25N_STATREG)
 #define W25N_STATUS_BBM_LUT_FULL       (1 << 6)
@@ -104,14 +90,6 @@
 #define W25N_STATUS_ERASE_FAIL         (1 << 2)
 #define W25N_STATUS_FLAG_WRITE_ENABLED (1 << 1)
 #define W25N_STATUS_FLAG_BUSY          (1 << 0)
-
-#define W25N_BBLUT_TABLE_ENTRY_COUNT     20
-#define W25N_BBLUT_TABLE_ENTRY_SIZE      4  // in bytes
-
-// Bits in LBA for BB LUT
-#define W25N_BBLUT_STATUS_ENABLED (1 << 15)
-#define W25N_BBLUT_STATUS_INVALID (1 << 14)
-#define W25N_BBLUT_STATUS_MASK    (W25N_BBLUT_STATUS_ENABLED | W25N_BBLUT_STATUS_INVALID)
 
 // Some useful defs and macros
 #define W25N_PAGE_SIZE fdevice->geometry.pageSize
@@ -127,36 +105,40 @@
 #define W25N_TIMEOUT_PAGE_READ_MS        2   // tREmax = 60us (ECC enabled)
 #define W25N_TIMEOUT_PAGE_PROGRAM_MS     2   // tPPmax = 700us
 #define W25N_TIMEOUT_BLOCK_ERASE_MS      15  // tBEmax = 10ms
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-#define W25N_TIMEOUT_RESET_MS            500 // tRSTmax = 500ms
-========
 #define W25N_TIMEOUT_RESET_MS            2   // tRSTmax = 500us
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 
 // Sizes (in bits)
 #define W25N_STATUS_REGISTER_SIZE        8
 #define W25N_STATUS_PAGE_ADDRESS_SIZE    16
 #define W25N_STATUS_COLUMN_ADDRESS_SIZE  16
 
-typedef struct bblut_s {
-    uint16_t pba;
-    uint16_t lba;
-} bblut_t;
+static uint8_t g_isUseDummyByte;
+static uint8_t g_readStatusReg;
+static uint8_t g_writeStatusReg;
 
 // Table of recognised FLASH devices
 struct {
     uint32_t        jedecID;
+    uint16_t        maxReadClkSPIMHz;
     flashSector_t   sectors;
     uint16_t        pagesPerSector;
     uint16_t        pageSize;
+    int32_t         bbReplacementBlocks;
+    uint8_t         readStatusReg;
+    uint8_t         writeStatusReg;
+    uint8_t         bufReadModeSet;
+    uint8_t         isUseDummyByte;
 } w25nFlashConfig[] = {
     // Winbond W25N01GV
     // Datasheet: https://www.winbond.com/resource-files/W25N01GV%20Rev%20R%20070323.pdf
-    { 0xEFAA21, 2048, 64, 1024 },
+    { 0xEFAA21, 100, 1024, 64, 2048, 20, 0x05, 0x01, 0x02, 1 },
     // Winbond W25N02KV
     // Datasheet: https://www.winbond.com/resource-files/W25N02KVxxIRU_Datasheet_RevM.pdf
-    { 0xEFAA22, 2048, 64, 2048 },
-    { 0, 0, 0, 0 },
+    { 0xEFAA22, 100, 2048, 64, 2048, 20, 0x05, 0x01, 0x02, 1 },
+    // Macronix MX35LF2GE4AD
+    // Datasheet: https://www.macronix.com/Lists/Datasheet/Attachments/8934/MX35LF2GE4AD,%203V,%202Gb,%20v1.6.pdf
+    { 0xC22603, 80, 2048, 64, 2048, 40, 0x0F, 0x1F, 0x00, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
 };
 
 static bool w25n_waitForReady(flashDevice_t *fdevice);
@@ -195,10 +177,16 @@ static void w25n_performOneByteCommand(flashDeviceIO_t *io, uint8_t command)
 
 static void w25n_performCommandWithPageAddress(flashDeviceIO_t *io, uint8_t command, uint32_t pageAddress)
 {
+    uint8_t dummyval;
+    if(g_isUseDummyByte == 1)
+        dummyval = 0;
+    else
+        dummyval = (pageAddress >> 16) & 0xff;
+
     if (io->mode == FLASHIO_SPI) {
         extDevice_t *dev = io->handle.dev;
 
-        uint8_t cmd[] = { command, 0, (pageAddress >> 8) & 0xff, (pageAddress >> 0) & 0xff};
+        uint8_t cmd[] = { command, dummyval, (pageAddress >> 8) & 0xff, (pageAddress >> 0) & 0xff};           
 
         busSegment_t segments[] = {
                 {.u.buffers = {cmd, NULL}, sizeof(cmd), true, NULL},
@@ -213,12 +201,10 @@ static void w25n_performCommandWithPageAddress(flashDeviceIO_t *io, uint8_t comm
 #ifdef USE_QUADSPI
     else if (io->mode == FLASHIO_QUADSPI) {
         extDevice_t *dev = io->handle.dev;
-
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        quadSpiInstructionWithAddress1LINE(quadSpi, command, 0, pageAddress & 0xffff, W25N_STATUS_PAGE_ADDRESS_SIZE + 8);
-========
-        quadSpiInstructionWithAddress1LINE(dev, command, 0, pageAddress & 0xffff, W25N_STATUS_PAGE_ADDRESS_SIZE + 8);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
+        if(g_isUseDummyByte == 1)
+            quadSpiInstructionWithAddress1LINE(dev, command, 0, pageAddress & 0xffff, W25N_STATUS_PAGE_ADDRESS_SIZE + 8);
+        else
+            quadSpiInstructionWithAddress1LINE(dev, command, 0, pageAddress & 0xffffff, W25N_STATUS_PAGE_ADDRESS_SIZE + 8);
     }
 #endif
 }
@@ -252,11 +238,7 @@ static uint8_t w25n_readRegister(flashDeviceIO_t *io, uint8_t reg)
         extDevice_t *dev = io->handle.dev;
 
         uint8_t in[W25N_STATUS_REGISTER_SIZE / 8];
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        quadSpiReceiveWithAddress1LINE(quadSpi, W25N_INSTRUCTION_READ_STATUS_REG, 0, reg, W25N_STATUS_REGISTER_SIZE, in, sizeof(in));
-========
         quadSpiReceiveWithAddress1LINE(dev, W25N_INSTRUCTION_READ_STATUS_REG, 0, reg, W25N_STATUS_REGISTER_SIZE, in, sizeof(in));
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 
         return in[0];
     }
@@ -287,19 +269,11 @@ static void w25n_writeRegister(flashDeviceIO_t *io, uint8_t reg, uint8_t data)
    else if (io->mode == FLASHIO_QUADSPI) {
        extDevice_t *dev = io->handle.dev;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-       quadSpiTransmitWithAddress1LINE(quadSpi, W25N_INSTRUCTION_WRITE_STATUS_REG, 0, reg, W25N_STATUS_REGISTER_SIZE, &data, 1);
-========
        quadSpiTransmitWithAddress1LINE(dev, W25N_INSTRUCTION_WRITE_STATUS_REG, 0, reg, W25N_STATUS_REGISTER_SIZE, &data, 1);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
    }
 #endif
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-
-========
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 static void w25n_deviceReset(flashDevice_t *fdevice)
 {
     flashDeviceIO_t *io = &fdevice->io;
@@ -320,11 +294,7 @@ static void w25n_deviceReset(flashDevice_t *fdevice)
     w25n_writeRegister(io, W25N_CONF_REG, W25N_CONFIG_ECC_ENABLE|W25N_CONFIG_BUFFER_READ_MODE);
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-bool w25n_isReady(flashDevice_t *fdevice)
-========
 static bool w25n_isReady(flashDevice_t *fdevice)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     // If we're waiting on DMA completion, then SPI is busy
     if (fdevice->io.mode == FLASHIO_SPI) {
@@ -367,7 +337,6 @@ static void w25n_writeEnable(flashDevice_t *fdevice)
 }
 
 const flashVTable_t w25n_vTable;
-
 bool w25n_identify(flashDevice_t *fdevice, uint32_t jedecID)
 {
     flashGeometry_t *geometry = &fdevice->geometry;
@@ -375,9 +344,15 @@ bool w25n_identify(flashDevice_t *fdevice, uint32_t jedecID)
 
     for (index = 0; w25nFlashConfig[index].jedecID; index++) {
         if (w25nFlashConfig[index].jedecID == jedecID) {
+            g_isUseDummyByte = w25nFlashConfig[index].isUseDummyByte;
+            g_readStatusReg = w25nFlashConfig[index].readStatusReg;
+            g_writeStatusReg = w25nFlashConfig[index].writeStatusReg;
+            geometry->maxReadClkSPIHz = w25nFlashConfig[index].maxReadClkSPIMHz * 1000000;
             geometry->sectors = w25nFlashConfig[index].sectors;
             geometry->pagesPerSector = w25nFlashConfig[index].pagesPerSector;
             geometry->pageSize = w25nFlashConfig[index].pageSize;
+            geometry->bbReplacementBlocks = w25nFlashConfig[index].bbReplacementBlocks;
+            geometry->bufReadModeSet = w25nFlashConfig[index].bufReadModeSet;
             break;
         }
     }
@@ -397,13 +372,8 @@ bool w25n_identify(flashDevice_t *fdevice, uint32_t jedecID)
 
     const uint32_t managementStartBlock = W25N_BB_MANAGEMENT_START_BLOCK >= 0 ? W25N_BB_MANAGEMENT_START_BLOCK : fdevice->geometry.sectors + W25N_BB_MANAGEMENT_START_BLOCK;
     flashPartitionSet(FLASH_PARTITION_TYPE_BADBLOCK_MANAGEMENT,
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-            W25N_BB_MANAGEMENT_START_BLOCK,
-            W25N_BB_MANAGEMENT_START_BLOCK + W25N_BB_MANAGEMENT_BLOCKS - 1);
-========
             managementStartBlock,
             managementStartBlock + W25N_BB_MANAGEMENT_BLOCKS - 1);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 
     fdevice->couldBeBusy = true; // Just for luck we'll assume the chip could be busy even though it isn't specced to be
     fdevice->vTable = &w25n_vTable;
@@ -413,12 +383,7 @@ bool w25n_identify(flashDevice_t *fdevice, uint32_t jedecID)
 
 static void w25n_deviceInit(flashDevice_t *flashdev);
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-
-void w25n_configure(flashDevice_t *fdevice, uint32_t configurationFlags)
-========
 static void w25n_configure(flashDevice_t *fdevice, uint32_t configurationFlags)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     if (configurationFlags & FLASH_CF_SYSTEM_IS_MEMORY_MAPPED) {
         return;
@@ -441,7 +406,7 @@ static void w25n_configure(flashDevice_t *fdevice, uint32_t configurationFlags)
     // If it ever run out, the device becomes unusable.
 
     if (fdevice->io.mode == FLASHIO_SPI) {    // Need to set clock speed for 8kHz logging support with SPI
-        spiSetClkDivisor(fdevice->io.handle.dev, spiCalculateDivider(100000000));
+        spiSetClkDivisor(fdevice->io.handle.dev, spiCalculateDivider(fdevice->geometry.maxReadClkSPIHz));
     }
 
     w25n_deviceInit(fdevice);
@@ -450,11 +415,7 @@ static void w25n_configure(flashDevice_t *fdevice, uint32_t configurationFlags)
 /**
  * Erase a sector full of bytes to all 1's at the given byte offset in the flash chip.
  */
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_eraseSector(flashDevice_t *fdevice, uint32_t address)
-========
 static void w25n_eraseSector(flashDevice_t *fdevice, uint32_t address)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
 
     w25n_waitForReady(fdevice);
@@ -470,11 +431,7 @@ static void w25n_eraseSector(flashDevice_t *fdevice, uint32_t address)
 // W25N01G does not support full chip erase.
 // Call eraseSector repeatedly.
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_eraseCompletely(flashDevice_t *fdevice)
-========
 static void w25n_eraseCompletely(flashDevice_t *fdevice)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     for (uint32_t block = 0; block < fdevice->geometry.sectors; block++) {
         w25n_eraseSector(fdevice, W25N_BLOCK_TO_LINEAR(block));
@@ -506,11 +463,7 @@ static void w25n_programDataLoad(flashDevice_t *fdevice, uint16_t columnAddress,
    else if (fdevice->io.mode == FLASHIO_QUADSPI) {
        extDevice_t *dev = fdevice->io.handle.dev;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-       quadSpiTransmitWithAddress1LINE(quadSpi, W25N_INSTRUCTION_PROGRAM_DATA_LOAD, 0, columnAddress, W25N_STATUS_COLUMN_ADDRESS_SIZE, data, length);
-========
        quadSpiTransmitWithAddress1LINE(dev, W25N_INSTRUCTION_PROGRAM_DATA_LOAD, 0, columnAddress, W25N_STATUS_COLUMN_ADDRESS_SIZE, data, length);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
     }
 #endif
 
@@ -541,11 +494,7 @@ static void w25n_randomProgramDataLoad(flashDevice_t *fdevice, uint16_t columnAd
     else if (fdevice->io.mode == FLASHIO_QUADSPI) {
         extDevice_t *dev = fdevice->io.handle.dev;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        quadSpiTransmitWithAddress1LINE(quadSpi, W25N_INSTRUCTION_RANDOM_PROGRAM_DATA_LOAD, 0, columnAddress, W25N_STATUS_COLUMN_ADDRESS_SIZE, data, length);
-========
         quadSpiTransmitWithAddress1LINE(dev, W25N_INSTRUCTION_RANDOM_PROGRAM_DATA_LOAD, 0, columnAddress, W25N_STATUS_COLUMN_ADDRESS_SIZE, data, length);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
      }
 #endif
 
@@ -619,37 +568,30 @@ static busStatus_e w25n_callbackReady(uintptr_t arg)
 #ifdef USE_QUADSPI
 static bool isProgramming = false;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_pageProgramBegin(flashDevice_t *fdevice, uint32_t address, void (*callback)(uint32_t length))
-========
 static void w25n_pageProgramBegin(flashDevice_t *fdevice, uint32_t address, void (*callback)(uintptr_t arg))
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     fdevice->callback = callback;
+    fdevice->currentWriteAddress = address;
 
-    if (bufferDirty) {
-        if (address != programLoadAddress) {
-            w25n_waitForReady(fdevice);
+    if (bufferDirty && address != programLoadAddress) {
+        w25n_waitForReady(fdevice);
 
-            isProgramming = false;
+        isProgramming = false;
 
-            w25n_writeEnable(fdevice);
+        w25n_writeEnable(fdevice);
 
-            w25n_programExecute(fdevice, W25N_LINEAR_TO_PAGE(programStartAddress));
+        w25n_programExecute(fdevice, W25N_LINEAR_TO_PAGE(programStartAddress));
 
-            bufferDirty = false;
-            isProgramming = true;
-        }
-    } else {
+        bufferDirty = false;
+        isProgramming = true;
+    }
+
+    if (!bufferDirty) {
         programStartAddress = programLoadAddress = address;
     }
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const **buffers, const uint32_t *bufferSizes, uint32_t bufferCount)
-========
 static uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const **buffers, const uint32_t *bufferSizes, uint32_t bufferCount)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     if (bufferCount < 1) {
         fdevice->callback(0);
@@ -682,11 +624,7 @@ static uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const *
 
 static uint32_t currentPage = UINT32_MAX;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_pageProgramFinish(flashDevice_t *fdevice)
-========
 static void w25n_pageProgramFinish(flashDevice_t *fdevice)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     if (bufferDirty && W25N_LINEAR_TO_COLUMN(programLoadAddress) == 0) {
 
@@ -701,11 +639,7 @@ static void w25n_pageProgramFinish(flashDevice_t *fdevice)
     }
 }
 #else
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_pageProgramBegin(flashDevice_t *fdevice, uint32_t address, void (*callback)(uint32_t length))
-========
 static void w25n_pageProgramBegin(flashDevice_t *fdevice, uint32_t address, void (*callback)(uintptr_t arg))
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     fdevice->callback = callback;
     fdevice->currentWriteAddress = address;
@@ -715,32 +649,8 @@ static void w25n_pageProgramBegin(flashDevice_t *fdevice, uint32_t address, void
 static uint32_t currentPage = UINT32_MAX;
 
 // Called in ISR context
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-// Check if the status was busy and if so repeat the poll
-busStatus_e w25n_callbackReady(uint32_t arg)
-{
-    flashDevice_t *fdevice = (flashDevice_t *)arg;
-    extDevice_t *dev = fdevice->io.handle.dev;
-
-    uint8_t readyPoll = dev->bus->curSegment->u.buffers.rxData[2];
-
-    if (readyPoll & W25N_STATUS_FLAG_BUSY) {
-        return BUS_BUSY;
-    }
-
-    // Bus is now known not to be busy
-    fdevice->couldBeBusy = false;
-
-    return BUS_READY;
-}
-
-// Called in ISR context
-// A write enable has just been issued
-busStatus_e w25n_callbackWriteEnable(uint32_t arg)
-========
 // A write enable has just been issued
 static busStatus_e w25n_callbackWriteEnable(uintptr_t arg)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     flashDevice_t *fdevice = (flashDevice_t *)arg;
 
@@ -752,11 +662,7 @@ static busStatus_e w25n_callbackWriteEnable(uintptr_t arg)
 
 // Called in ISR context
 // Write operation has just completed
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-busStatus_e w25n_callbackWriteComplete(uint32_t arg)
-========
 static busStatus_e w25n_callbackWriteComplete(uintptr_t arg)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     flashDevice_t *fdevice = (flashDevice_t *)arg;
 
@@ -769,11 +675,7 @@ static busStatus_e w25n_callbackWriteComplete(uintptr_t arg)
     return BUS_READY;
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const **buffers, const uint32_t *bufferSizes, uint32_t bufferCount)
-========
 static uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const **buffers, const uint32_t *bufferSizes, uint32_t bufferCount)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     if (bufferCount < 1) {
         fdevice->callback(0);
@@ -781,12 +683,13 @@ static uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const *
     }
 
     // The segment list cannot be in automatic storage as this routine is non-blocking
-    STATIC_DMA_DATA_AUTO uint8_t readStatus[] = { W25N_INSTRUCTION_READ_STATUS_REG, W25N_STAT_REG, 0 };
+    STATIC_DMA_DATA_AUTO uint8_t readStatus[] = { 0, W25N_STAT_REG, 0 };
     STATIC_DMA_DATA_AUTO uint8_t readyStatus[3];
     STATIC_DMA_DATA_AUTO uint8_t writeEnable[] = { W25N_INSTRUCTION_WRITE_ENABLE };
     STATIC_DMA_DATA_AUTO uint8_t progExecCmd[] = { W25N_INSTRUCTION_PROGRAM_EXECUTE, 0, 0, 0};
     STATIC_DMA_DATA_AUTO uint8_t progExecDataLoad[] = { W25N_INSTRUCTION_PROGRAM_DATA_LOAD, 0, 0};
     STATIC_DMA_DATA_AUTO uint8_t progRandomProgDataLoad[] = { W25N_INSTRUCTION_RANDOM_PROGRAM_DATA_LOAD, 0, 0};
+    readStatus[0] = W25N_INSTRUCTION_READ_STATUS_REG;
 
     static busSegment_t segmentsDataLoad[] = {
         {.u.buffers = {readStatus, readyStatus}, sizeof(readStatus), true, w25n_callbackReady},
@@ -850,6 +753,7 @@ static uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const *
         // Flash the loaded data
         currentPage = W25N_LINEAR_TO_PAGE(programStartAddress);
 
+        progExecCmd[1] = (currentPage >> 16) & 0xff;
         progExecCmd[2] = (currentPage >> 8) & 0xff;
         progExecCmd[3] = currentPage & 0xff;
 
@@ -881,11 +785,7 @@ static uint32_t w25n_pageProgramContinue(flashDevice_t *fdevice, uint8_t const *
     return fdevice->bytesWritten;
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_pageProgramFinish(flashDevice_t *fdevice)
-========
 static void w25n_pageProgramFinish(flashDevice_t *fdevice)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     UNUSED(fdevice);
 }
@@ -907,22 +807,14 @@ static void w25n_pageProgramFinish(flashDevice_t *fdevice)
  * break this operation up into one beginProgram call, one or more continueProgram calls, and one finishProgram call.
  */
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_pageProgram(flashDevice_t *fdevice, uint32_t address, const uint8_t *data, uint32_t length, void (*callback)(uint32_t length))
-========
 static void w25n_pageProgram(flashDevice_t *fdevice, uint32_t address, const uint8_t *data, uint32_t length, void (*callback)(uintptr_t arg))
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     w25n_pageProgramBegin(fdevice, address, callback);
     w25n_pageProgramContinue(fdevice, &data, &length, 1);
     w25n_pageProgramFinish(fdevice);
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_flush(flashDevice_t *fdevice)
-========
 static void w25n_flush(flashDevice_t *fdevice)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     if (bufferDirty) {
         currentPage = W25N_LINEAR_TO_PAGE(programStartAddress); // reset page to the page being written
@@ -933,11 +825,7 @@ static void w25n_flush(flashDevice_t *fdevice)
     }
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_addError(uint32_t address, uint8_t code)
-========
 static void w25n_addError(uint32_t address, uint8_t code)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     UNUSED(address);
     UNUSED(code);
@@ -963,13 +851,6 @@ static void w25n_addError(uint32_t address, uint8_t code)
 // (3) Issue READ_DATA on column address.
 // (4) Return transferLength.
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-int w25n_readBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buffer, uint32_t length)
-{
-    uint32_t targetPage = W25N_LINEAR_TO_PAGE(address);
-
-    if (currentPage != targetPage) {
-========
 static int w25n_readBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buffer, uint32_t length)
 {
     uint32_t targetPage = W25N_LINEAR_TO_PAGE(address);
@@ -983,7 +864,6 @@ static int w25n_readBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buf
     if (was_dirty || page_change) {
         // if the buffer was dirty, we re-read the freshly written data, including the results of any write failures
 
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
         if (!w25n_waitForReady(fdevice)) {
             return 0;
         }
@@ -1037,13 +917,8 @@ static int w25n_readBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buf
     else if (fdevice->io.mode == FLASHIO_QUADSPI) {
         extDevice_t *dev = fdevice->io.handle.dev;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        //quadSpiReceiveWithAddress1LINE(quadSpi, W25N_INSTRUCTION_READ_DATA, 8, column, W25N_STATUS_COLUMN_ADDRESS_SIZE, buffer, length);
-        quadSpiReceiveWithAddress4LINES(quadSpi, W25N_INSTRUCTION_FAST_READ_QUAD_OUTPUT, 8, column, W25N_STATUS_COLUMN_ADDRESS_SIZE, buffer, length);
-========
         //quadSpiReceiveWithAddress1LINE(dev, W25N_INSTRUCTION_READ_DATA, 8, column, W25N_STATUS_COLUMN_ADDRESS_SIZE, buffer, transferLength);
         quadSpiReceiveWithAddress4LINES(dev, W25N_INSTRUCTION_FAST_READ_QUAD_OUTPUT, 8, column, W25N_STATUS_COLUMN_ADDRESS_SIZE, buffer, transferLength);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
     }
 #endif
 
@@ -1074,11 +949,7 @@ static int w25n_readBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buf
     return transferLength;
 }
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-int w25n_readExtensionBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buffer, int length)
-========
 LOCAL_UNUSED_FUNCTION static int w25n_readExtensionBytes(flashDevice_t *fdevice, uint32_t address, uint8_t *buffer, int length)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
 
     if (!w25n_waitForReady(fdevice)) {
@@ -1117,11 +988,7 @@ LOCAL_UNUSED_FUNCTION static int w25n_readExtensionBytes(flashDevice_t *fdevice,
     else if (fdevice->io.mode == FLASHIO_QUADSPI) {
         extDevice_t *dev = fdevice->io.handle.dev;
 
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        quadSpiReceiveWithAddress1LINE(quadSpi, W25N_INSTRUCTION_READ_DATA, 8, column, W25N_STATUS_COLUMN_ADDRESS_SIZE, buffer, length);
-========
         quadSpiReceiveWithAddress1LINE(dev, W25N_INSTRUCTION_READ_DATA, 8, column, W25N_STATUS_COLUMN_ADDRESS_SIZE, buffer, length);
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
     }
 #endif
 
@@ -1135,11 +1002,7 @@ LOCAL_UNUSED_FUNCTION static int w25n_readExtensionBytes(flashDevice_t *fdevice,
  *
  * Can be called before calling w25n_init() (the result would have totalSize = 0).
  */
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-const flashGeometry_t* w25n_getGeometry(flashDevice_t *fdevice)
-========
 static const flashGeometry_t* w25n_getGeometry(flashDevice_t *fdevice)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
 {
     return &fdevice->geometry;
 }
@@ -1158,133 +1021,6 @@ const flashVTable_t w25n_vTable = {
     .readBytes = w25n_readBytes,
     .getGeometry = w25n_getGeometry,
 };
-
-typedef volatile struct cb_context_s {
-    flashDevice_t *fdevice;
-    bblut_t *bblut;
-    int lutsize;
-    int lutindex;
-} cb_context_t;
-
-// Called in ISR context
-// Read of BBLUT entry has just completed
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-busStatus_e w25n_readBBLUTCallback(uint32_t arg)
-========
-static busStatus_e w25n_readBBLUTCallback(uintptr_t arg)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
-{
-    cb_context_t *cb_context = (cb_context_t *)arg;
-    flashDevice_t *fdevice = cb_context->fdevice;
-    uint8_t *rxData = fdevice->io.handle.dev->bus->curSegment->u.buffers.rxData;
-
-    cb_context->bblut->pba = (rxData[0] << 16)|rxData[1];
-    cb_context->bblut->lba = (rxData[2] << 16)|rxData[3];
-
-    if (++cb_context->lutindex < cb_context->lutsize) {
-        cb_context->bblut++;
-        return BUS_BUSY; // Repeat the operation
-    }
-
-    return BUS_READY; // All done
-}
-
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-
-void w25n_readBBLUT(flashDevice_t *fdevice, bblut_t *bblut, int lutsize)
-========
-LOCAL_UNUSED_FUNCTION static void w25n_readBBLUT(flashDevice_t *fdevice, bblut_t *bblut, int lutsize)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
-{
-    UNUSED(bblut);
-    UNUSED(lutsize);
-
-    uint8_t in[4];
-
-    if (fdevice->io.mode == FLASHIO_SPI) {
-        extDevice_t *dev = fdevice->io.handle.dev;
-
-        uint8_t cmd[4];
-
-        cmd[0] = W25N_INSTRUCTION_READ_BBM_LUT;
-        cmd[1] = 0;
-
-        busSegment_t segments[] = {
-                {.u.buffers = {cmd, NULL}, sizeof(cmd), false, NULL},
-                {.u.buffers = {NULL, in}, sizeof(in), true, w25n_readBBLUTCallback},
-                {.u.link = {NULL, NULL}, 0, true, NULL},
-        };
-
-        spiSequence(dev, &segments[0]);
-
-        // Block pending completion of SPI access
-        spiWait(dev);
-    }
-#ifdef USE_QUADSPI
-    else if (fdevice->io.mode == FLASHIO_QUADSPI) {
-        extDevice_t *dev = fdevice->io.handle.dev;
-
-        // Note: Using HAL QuadSPI there doesn't appear to be a way to send 2 bytes, then blocks of 4 bytes, while keeping the CS line LOW
-        // thus, we have to read the entire BBLUT in one go and process the result.
-
-        uint8_t bblutBuffer[W25N_BBLUT_TABLE_ENTRY_COUNT * W25N_BBLUT_TABLE_ENTRY_SIZE];
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        quadSpiReceive1LINE(quadSpi, W25N_INSTRUCTION_READ_BBM_LUT, 8, bblutBuffer, sizeof(bblutBuffer));
-========
-        quadSpiReceive1LINE(dev, W25N_INSTRUCTION_READ_BBM_LUT, 8, bblutBuffer, sizeof(bblutBuffer));
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
-
-        for (int i = 0, offset = 0 ; i < lutsize ; i++, offset += 4) {
-            if (i < W25N_BBLUT_TABLE_ENTRY_COUNT) {
-                bblut[i].pba = (in[offset + 0] << 16)|in[offset + 1];
-                bblut[i].lba = (in[offset + 2] << 16)|in[offset + 3];
-            }
-        }
-    }
-#endif
-}
-
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-void w25n_writeBBLUT(flashDevice_t *fdevice, uint16_t lba, uint16_t pba)
-========
-LOCAL_UNUSED_FUNCTION static void w25n_writeBBLUT(flashDevice_t *fdevice, uint16_t lba, uint16_t pba)
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
-{
-    w25n_waitForReady(fdevice);
-
-    if (fdevice->io.mode == FLASHIO_SPI) {
-        extDevice_t *dev = fdevice->io.handle.dev;
-
-        uint8_t cmd[5] = { W25N_INSTRUCTION_BB_MANAGEMENT, lba >> 8, lba, pba >> 8, pba };
-
-        busSegment_t segments[] = {
-                {.u.buffers = {cmd, NULL}, sizeof(cmd), true, NULL},
-                {.u.link = {NULL, NULL}, 0, true, NULL},
-        };
-
-        // Ensure any prior DMA has completed before continuing
-        spiWait(dev);
-
-        spiSequence(dev, &segments[0]);
-
-        // Block pending completion of SPI access
-        spiWait(dev);
-    }
-#ifdef USE_QUADSPI
-    else if (fdevice->io.mode == FLASHIO_QUADSPI) {
-        extDevice_t *dev = fdevice->io.handle.dev;
-
-        uint8_t data[4] = { lba >> 8, lba, pba >> 8, pba };
-<<<<<<<< HEAD:src/main/drivers/flash_w25n.c
-        quadSpiInstructionWithData1LINE(quadSpi, W25N_INSTRUCTION_BB_MANAGEMENT, 0, data, sizeof(data));
-========
-        quadSpiInstructionWithData1LINE(dev, W25N_INSTRUCTION_BB_MANAGEMENT, 0, data, sizeof(data));
->>>>>>>> 503c0851a61ca8f4bb3b9d27747419dc5af58444:src/main/drivers/flash/flash_w25n.c
-    }
-#endif
-
-    w25n_setTimeout(fdevice, W25N_TIMEOUT_PAGE_PROGRAM_MS);
-}
 
 static void w25n_deviceInit(flashDevice_t *flashdev)
 {

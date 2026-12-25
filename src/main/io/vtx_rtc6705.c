@@ -57,8 +57,6 @@ static uint16_t rtc6705Frequency;
 static int8_t rtc6705PowerIndex;
 static bool rtc6705PitModeActive;
 
-static bool rtc6705Reinitialized = false;
-
 static void vtxRTC6705SetBandAndChannel(vtxDevice_t *vtxDevice, uint8_t band, uint8_t channel);
 static void vtxRTC6705SetFrequency(vtxDevice_t *vtxDevice, uint16_t frequency);
 
@@ -92,14 +90,13 @@ bool vtxRTC6705CanUpdate(void)
     return true;
 }
 
-#if defined(RTC6705_POWER_PIN) && !defined(RTC6705_EXPAND_POWER_CTRL) && !defined(RTC6705_DYNAMIC_POWER_CTRL)
+#ifdef RTC6705_POWER_PIN
 static void vtxRTC6705Configure(vtxDevice_t *vtxDevice)
 {
     uint16_t newPowerValue = 0;
     vtxCommonLookupPowerValue(vtxDevice, rtc6705PowerIndex, &newPowerValue);
     rtc6705SetRFPower(newPowerValue);
     vtxRTC6705SetFrequency(vtxDevice, rtc6705Frequency);
-    rtc6705Reinitialized = true;
 }
 
 static void vtxRTC6705EnableAndConfigure(vtxDevice_t *vtxDevice)
@@ -157,8 +154,8 @@ static void vtxRTC6705SetPowerByIndex(vtxDevice_t *vtxDevice, uint8_t index)
 static void vtxRTC6705SetPitMode(vtxDevice_t *vtxDevice, uint8_t onoff)
 {
     UNUSED(vtxDevice);
-#if defined(RTC6705_POWER_PIN) && !defined(RTC6705_EXPAND_POWER_CTRL) && !defined(RTC6705_DYNAMIC_POWER_CTRL)
-    if (onoff == 2) {
+#ifdef RTC6705_POWER_PIN
+    if (onoff) {
         // power device off
         if (!rtc6705PitModeActive) {
             // on, power it off
@@ -187,11 +184,10 @@ static void vtxRTC6705SetPitMode(vtxDevice_t *vtxDevice, uint8_t onoff)
 static void vtxRTC6705SetFrequency(vtxDevice_t *vtxDevice, uint16_t frequency)
 {
     UNUSED(vtxDevice);
-    if (frequency >= VTX_RTC6705_FREQ_MIN && frequency <= VTX_RTC6705_FREQ_MAX && (frequency != rtc6705Frequency || rtc6705Reinitialized)) {
+    if (frequency >= VTX_RTC6705_FREQ_MIN &&  frequency <= VTX_RTC6705_FREQ_MAX) {
         frequency = constrain(frequency, VTX_RTC6705_FREQ_MIN, VTX_RTC6705_FREQ_MAX);
         rtc6705Frequency = frequency;
         rtc6705SetFrequency(frequency);
-        rtc6705Reinitialized = false;
     }
 }
 

@@ -31,9 +31,9 @@
 
 #if !defined(CONFIG_IN_FLASH)
 #if defined(CONFIG_IN_RAM) && defined(PERSISTENT)
-PERSISTENT uint8_t eepromData[EEPROM_SIZE];
+PERSISTENT __attribute__((aligned(8))) uint8_t eepromData[EEPROM_SIZE];
 #else
-uint8_t eepromData[EEPROM_SIZE];
+__attribute__((aligned(8))) uint8_t eepromData[EEPROM_SIZE];
 #endif
 #endif
 
@@ -181,7 +181,10 @@ configStreamerResult_e config_streamer_finish(config_streamer_t *c)
 #elif defined(CONFIG_IN_RAM)
         // NOP
 #elif defined(CONFIG_IN_FILE) || defined(CONFIG_IN_FLASH)
-        configLock();
+        const configStreamerResult_e result = configLock();
+        if (c->err == CONFIG_RESULT_SUCCESS) {
+            c->err = result;
+        }
 #endif
         c->unlocked = false;
     }

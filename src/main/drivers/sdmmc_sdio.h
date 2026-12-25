@@ -30,13 +30,7 @@
 #include <stdint.h>
 
 #include "platform.h"
-#ifdef STM32F4
-#include "stm32f4xx.h"
-#endif
-
-#ifdef STM32F7
-#include "stm32f7xx.h"
-#endif
+#include "drivers/dma.h"
 
  /* SDCARD pinouts
  *
@@ -217,7 +211,7 @@ typedef struct
 extern           SD_CardInfo_t               SD_CardInfo;
 extern           SD_CardType_t               SD_CardType;
 
-bool             SD_Initialize_LL            (DMA_Stream_TypeDef *dma);
+bool             SD_InitialiseHardware            (dmaResource_t *dma);
 SD_Error_t       SD_Init                     (void);
 bool             SD_IsDetected             (void);
 bool             SD_GetState                 (void);
@@ -229,7 +223,6 @@ SD_Error_t       SD_WriteBlocks_DMA          (uint64_t WriteAddress, uint32_t *b
 SD_Error_t       SD_CheckWrite               (void);
 
 SD_Error_t       SD_Erase                    (uint64_t StartAddress, uint64_t EndAddress);
-SD_Error_t       SD_GetCardStatus            (SD_CardStatus_t* pCardStatus);
 
 /* ------------------------------------------------------------------------------------------------------------------*/
 

@@ -125,7 +125,7 @@ bool rtc6705IOInit(const vtxIOConfig_t *vtxIOConfig)
 #endif
 
     // RTC6705 when using SOFT SPI driver doesn't use an SPI device, so don't attempt to initialise an spiInstance.
-    SPI_TypeDef *spiInstance = spiInstanceByDevice(SPI_CFG_TO_DEV(vtxIOConfig->spiDevice));
+    spiResource_t *spiInstance = spiInstanceByDevice(SPI_CFG_TO_DEV(vtxIOConfig->spiDevice));
     if (spiInstance && spiSetBusInstance(&devInstance, vtxIOConfig->spiDevice)) {
         dev = &devInstance;
         dev->busType_u.spi.csnPin = csnPin;
@@ -194,7 +194,7 @@ void rtc6705SetFrequency(uint16_t frequency)
 }
 
 #ifdef RTC6705_DYNAMIC_POWER_CTRL
-void rtc6705DynamicPowerControl(uint8_t power)
+static void rtc6705DynamicPowerControl(uint8_t power)
 {
     power &= 0x03; // mask lsb 2 bits, vtx power value should be 0~3
 
@@ -226,7 +226,6 @@ void rtc6705SetRFPower(uint8_t rf_power)
 #elif defined(RTC6705_DYNAMIC_POWER_CTRL)
     rtc6705DynamicPowerControl(rf_power);
 #endif
-
 #if defined(USE_VTX_RTC6705_SOFTSPI)
     if (!dev) {
         rtc6705SoftSpiSetRFPower(rf_power);
